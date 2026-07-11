@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.runtime/
+.runtime-*/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log
+.env
+.env.*
+!*.example
+coverage/

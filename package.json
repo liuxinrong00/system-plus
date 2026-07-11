@@ -1,0 +1,17 @@
+{
+  "name": "system-plus",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "External audited NewAPI channel-pool control plane",
+  "engines": { "node": ">=24.0.0 <25" },
+  "scripts": {
+    "start": "node src/main.mjs",
+    "cli": "node src/cli/main.mjs",
+    "test": "node --test tests/integration/server.test.mjs tests/integration/lifecycle.test.mjs",
+    "clean-test": "node scripts/clean-test.mjs",
+    "build": "node scripts/build.mjs",
+    "verify-build": "node scripts/verify-build.mjs",
+    "test:production": "node scripts/production-test.mjs"
+  }
+}

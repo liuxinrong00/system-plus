@@ -1,0 +1,15 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { Store } from '../../src/db/store.mjs';
+import { SystemService } from '../../src/services/system.mjs';
+import { createApp } from '../../src/server/app.mjs';
+
+async function fixture(t){const root=await mkdtemp(join(tmpdir(),'system-plus-'));const store=new Store(join(root,'data.sqlite'));const authRoot=randomBytes(32),fingerprintKey=randomBytes(32);const service=new SystemService({store,authRoot,fingerprintKey});const user=await service.createUser({username:'operator1',displayName:'Operator',password:'correct horse battery staple',roles:['REQUESTER','APPROVER','OPERATOR','AUDITOR']});const enrollment=service.enrollment(user.id);const app=createApp({service,config:{webRoot:join(process.cwd(),'src','web'),production:false,origin:null}});await new Promise((resolve)=>app.listen(0,'127.0.0.1',resolve));const port=app.address().port;t.after(async()=>{await new Promise(resolve=>app.close(resolve));store.close();authRoot.fill(0);fingerprintKey.fill(0);await rm(root,{recursive:true,force:true});});return {service,enrollment,url:`http://127.0.0.1:${port}`};}
+
+test('health and dashboard expose setup-safe state',async(t)=>{const f=await fixture(t);const live=await fetch(`${f.url}/health/live`);assert.equal(live.status,200);assert.equal((await live.json()).data.status,'live');const denied=await fetch(`${f.url}/api/v1/dashboard`);assert.equal(denied.status,401);});
+test('MFA login creates session and dashboard has valid audit chain',async(t)=>{const f=await fixture(t);const login=await fetch(`${f.url}/api/v1/auth/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'operator1',password:'correct horse battery staple',totp:f.enrollment.currentCode})});const payload=await login.json();assert.equal(login.status,200,JSON.stringify({code:payload.code,detail:payload.detail}));assert.ok(payload.data.csrfToken);const cookie=login.headers.get('set-cookie');assert.match(cookie,/HttpOnly/);const dashboard=await fetch(`${f.url}/api/v1/dashboard`,{headers:{cookie}});assert.equal(dashboard.status,200);assert.equal((await dashboard.json()).data.audit.valid,true);});
+test('forbidden API surface is absent',async(t)=>{const f=await fixture(t);for(const path of ['/api/v1/proxy','/api/v1/options','/api/v1/users/1','/api/v1/logs/delete','/api/v1/channels/bulk-delete']){const response=await fetch(`${f.url}${path}`);assert.equal(response.status,401);}});
