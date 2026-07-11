@@ -1,0 +1,7 @@
+{"file":".trellis/spec/backend/index.md","reason":"Backend structure, persistence, errors, logging, and quality guidance index."}
+{"file":".trellis/spec/frontend/index.md","reason":"Console structure, components, state, accessibility, and type-safety guidance index."}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"Required contract ownership across database, services, HTTP API, and console."}
+{"file":".trellis/spec/guides/code-reuse-thinking-guide.md","reason":"Single owners for operation states, payload normalization, and security constants."}
+{"file":".trellis/tasks/07-10-system-plus/research/newapi-contracts.md","reason":"Confirmed NewAPI interface boundary and mandatory version-sensitive capability probing."}
+{"file":".trellis/tasks/07-10-system-plus/research/security-controls.md","reason":"Required trust-boundary, approval, secret, SSRF, audit, and job controls."}
+{"file":".trellis/tasks/07-10-system-plus/research/console-design.md","reason":"Implement the operator IA, safety states, secret UX, and accessibility contract."}
