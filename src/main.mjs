@@ -6,15 +6,52 @@ import { loadRuntimeConfig, withValidatedTransport } from './config/runtime.mjs'
 import { Store } from './db/store.mjs';
 import { SystemService } from './services/system.mjs';
 import { startServer } from './server/app.mjs';
+import { createTargetRegistry } from './newapi/runtime.mjs';
+import { OperationExecutor } from './worker/executor.mjs';
 
 export async function startSystem(configOverride) {
   const config = withValidatedTransport(configOverride ?? await loadRuntimeConfig());
   await mkdir(dirname(config.databasePath), { recursive: true });
   const store = new Store(config.databasePath);
-  const service = new SystemService({ store, authRoot: config.authRoot, fingerprintKey: config.fingerprintKey, config });
-  const server = await startServer({ service, config });
-  const stop = () => server.close(() => { store.close(); config.authRoot.fill(0); config.fingerprintKey.fill(0); });
-  return Object.freeze({ server, store, service, stop, config });
+  let targets;
+  try {
+    targets = await createTargetRegistry(config);
+    for (const target of targets.values()) {
+      store.upsertInstance(target);
+    }
+    const executor = new OperationExecutor({
+      store,
+      targets,
+      reconciliationDelayMs: Number.isInteger(config.reconciliationDelayMs) ? config.reconciliationDelayMs : 1_000,
+    });
+    executor.recoverExpiredLeases();
+    executor.recoverPendingOperations();
+    const service = new SystemService({ store, authRoot: config.authRoot, fingerprintKey: config.fingerprintKey, executor, config });
+    const server = await startServer({ service, config });
+    const workerIntervalMs = Number.isInteger(config.workerIntervalMs) && config.workerIntervalMs >= 50 && config.workerIntervalMs <= 60_000 ? config.workerIntervalMs : 250;
+    let tick = Promise.resolve(null);
+    const runTick = () => {
+      tick = tick.then(() => executor.drainOnce());
+      tick.catch((error) => process.nextTick(() => { throw error; }));
+    };
+    const timer = setInterval(runTick, workerIntervalMs);
+    timer.unref?.();
+    runTick();
+    let stopped = false;
+    const stop = async () => {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+      await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      try { await tick; } finally {
+        targets.close(); store.close(); config.authRoot.fill(0); config.fingerprintKey.fill(0);
+      }
+    };
+    return Object.freeze({ server, store, service, executor, targets, stop, config });
+  } catch (error) {
+    targets?.close(); store.close(); config.authRoot.fill(0); config.fingerprintKey.fill(0);
+    throw error;
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

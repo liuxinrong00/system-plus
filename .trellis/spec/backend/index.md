@@ -18,6 +18,7 @@ This directory contains guidelines for backend development. Fill in each file wi
 | [Database Guidelines](./database-guidelines.md) | SQLite CAS, session rotation, and persistence contracts | Documented |
 | [Error Handling](./error-handling.md) | SafeError/problem contracts and unavailable capability semantics | Documented |
 | [Quality Guidelines](./quality-guidelines.md) | Runtime transport, origin, proxy, and cookie safety contracts | Documented |
+| [Execution Guidelines](./execution-guidelines.md) | Durable NewAPI mutation, lease fencing, verification, and reconciliation contracts | Documented |
 | [Logging Guidelines](./logging-guidelines.md) | Structured logging, log levels | To fill |
 
 ---
