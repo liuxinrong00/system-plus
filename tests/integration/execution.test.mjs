@@ -60,7 +60,7 @@ async function login(f,user,password) {
   const code=f.system.service.enrollment(user.id).currentCode;
   const response=await fetch(`${f.url}/api/v1/auth/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:user.username,password,totp:code})});
   assert.equal(response.status,200);
-  return {cookie:response.headers.get('set-cookie'),data:(await response.json()).data};
+  return {cookie:response.headers.get('set-cookie').split(';',1)[0],data:(await response.json()).data};
 }
 
 function headers(f,auth,version,extra={}) {

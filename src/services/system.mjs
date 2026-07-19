@@ -1,4 +1,3 @@
-import { createHash, randomBytes } from 'node:crypto';
 import { hashPassword, verifyPassword } from '../security/password.mjs';
 import { deriveTotpSecret, generateTotp, verifyTotp, TOTP_VERIFICATION_STATUS } from '../security/totp.mjs';
 import { issueOpaqueToken, hashOpaqueToken, verifyOpaqueTokenHash, OPAQUE_TOKEN_PURPOSE } from '../security/opaque-token.mjs';
@@ -16,12 +15,45 @@ function serializeOperation(row) { return Object.freeze({ id:row.id,type:row.typ
 const PROVISION_POLICY_KEYS=new Set(['provider','weight','allowedModels','desiredEnabled','stableWindowMs']);
 function provisionPolicy(value,type){if(!value||typeof value!=='object'||Array.isArray(value))throw new SafeError('VALIDATION_ERROR','Provisioning policy is required');for(const key of Object.keys(value))if(!PROVISION_POLICY_KEYS.has(key))throw new SafeError('VALIDATION_ERROR','Provisioning policy contains an unsupported field');const provider=requireString(value.provider,'provider',64);const weight=requireInteger(value.weight,'weight',1,1000);if(!Array.isArray(value.allowedModels)||value.allowedModels.length===0||value.allowedModels.length>100||value.allowedModels.some(model=>typeof model!=='string'||model.length===0||model.length>200))throw new SafeError('VALIDATION_ERROR','allowedModels is invalid');const desiredEnabled=requireBoolean(value.desiredEnabled,'desiredEnabled');const stableWindowMs=type==='ROTATE_MEMBER'?requireInteger(value.stableWindowMs??0,'stableWindowMs',0,30*24*60*60_000):0;return Object.freeze({provider,weight,allowedModels:[...new Set(value.allowedModels)].sort(),desiredEnabled,stableWindowMs});}
 
+const LOGIN_FAILURE_LIMIT = 5;
+const LOGIN_WINDOW_MS = 5 * 60_000;
+const LOGIN_BLOCK_MS = 5 * 60_000;
+const LOGIN_FAILURE_CAPACITY = 4096;
+const INVALID_PASSWORD_RECORD = Object.freeze({
+  salt: 'WlpaWlpaWlpaWlpaWlpaWg',
+  hash: 'RsAOZnvfxSsgSPjmsfPds9qX3TuOFFE1qoZXrVn5xz0',
+  params: Object.freeze({ N: 32768, r: 8, p: 1, keyLength: 32 }),
+});
+
+function assertLoginAllowed(failures, key, time) {
+  const entry = failures.get(key);
+  if (entry?.blockedUntil > time) {
+    throw new SafeError('RATE_LIMITED', 'Too many authentication attempts. Try again later.', 429);
+  }
+  if (entry?.blockedUntil > 0 && entry.blockedUntil <= time) failures.delete(key);
+}
+
+function recordLoginFailure(failures, key, time) {
+  const stored = failures.get(key);
+  const previous = stored && time - stored.firstFailureAt < LOGIN_WINDOW_MS ? stored : null;
+  const count = (previous?.count ?? 0) + 1;
+  if (!previous && failures.size >= LOGIN_FAILURE_CAPACITY) {
+    failures.delete(failures.keys().next().value);
+  }
+  failures.set(key, Object.freeze({
+    count,
+    firstFailureAt: previous?.firstFailureAt ?? time,
+    blockedUntil: count >= LOGIN_FAILURE_LIMIT ? time + LOGIN_BLOCK_MS : 0,
+  }));
+}
+
 export class SystemService {
   constructor({ store, authRoot, fingerprintKey, executor = null, clock = Date, config = {} }) {
     if (!store || !store.db) throw new TypeError('store is required');
     if (!(authRoot instanceof Uint8Array) || authRoot.length < 32) throw new TypeError('authRoot is required');
     if (!(fingerprintKey instanceof Uint8Array) || fingerprintKey.length < 32) throw new TypeError('fingerprintKey is required');
     this.store=store; this.authRoot=Buffer.from(authRoot); this.fingerprintKey=Buffer.from(fingerprintKey); this.executor=executor; this.clock=clock;
+    this.loginFailures = new Map();
     this.config=Object.freeze({ sessionIdleMs:config.sessionIdleMs ?? 30*60_000, sessionAbsoluteMs:config.sessionAbsoluteMs ?? 8*60*60_000, reauthMs:config.reauthMs ?? 5*60_000, planMs:config.planMs ?? 60*60_000 });
   }
   async createUser({ username, displayName, password, roles }) {
@@ -33,16 +65,51 @@ export class SystemService {
   }
   enrollment(userId) { const secret=deriveTotpSecret(this.authRoot,userId); try { return Object.freeze({userId,secret:secret.toString('base64'),currentCode:generateTotp(secret)}); } finally { secret.fill(0); } }
   async login({ username,password,totp }) {
-    const user=this.store.userByUsername(requireString(username,'username',64));
-    if (!user || user.disabledAt !== null || !(await verifyPassword(password,user.passwordRecord))) throw new SafeError('INVALID_CREDENTIALS','Invalid credentials',401);
-    const secret=deriveTotpSecret(this.authRoot,user.id); let result; try { result=verifyTotp({secret,code:requireString(totp,'totp',8),nowMs:nowMs(this.clock),lastAcceptedCounter:user.lastTotpCounter}); } finally { secret.fill(0); }
-    if (result.status !== TOTP_VERIFICATION_STATUS.ACCEPTED || !this.store.advanceTotp(user.id,result.counter)) throw new SafeError(result.status==='REPLAYED'?'REAUTH_REPLAYED':'INVALID_CREDENTIALS','Invalid credentials',401);
-    const session=issueOpaqueToken(OPAQUE_TOKEN_PURPOSE.SESSION); const csrf=issueOpaqueToken(OPAQUE_TOKEN_PURPOSE.CSRF); const time=nowMs(this.clock);
-    this.store.insertSession({tokenHash:session.tokenHash,userId:user.id,csrfHash:csrf.tokenHash,mfaAt:time,expiresAt:time+this.config.sessionIdleMs,absoluteExpiresAt:time+this.config.sessionAbsoluteMs});
-    this.store.transaction(()=>this.store.appendAudit({actorId:user.id,action:'LOGIN',resourceType:'session',resourceId:session.tokenHash,outcome:'SUCCEEDED',details:{}}));
+    const normalizedUsername = requireString(username, 'username', 64);
+    const time = nowMs(this.clock);
+    const failureKey = sha256(`login:${normalizedUsername}`);
+    assertLoginAllowed(this.loginFailures, failureKey, time);
+    const user = this.store.userByUsername(normalizedUsername);
+    let passwordValid = false;
+    try {
+      passwordValid = await verifyPassword(password, user?.passwordRecord ?? INVALID_PASSWORD_RECORD);
+    } catch {
+      passwordValid = false;
+    }
+    if (!user || user.disabledAt !== null || !passwordValid) {
+      recordLoginFailure(this.loginFailures, failureKey, time);
+      throw new SafeError('INVALID_CREDENTIALS','Invalid credentials',401);
+    }
+    let code;
+    try { code = requireString(totp, 'totp', 8); }
+    catch {
+      recordLoginFailure(this.loginFailures, failureKey, time);
+      throw new SafeError('INVALID_CREDENTIALS','Invalid credentials',401);
+    }
+    const secret=deriveTotpSecret(this.authRoot,user.id); let result;
+    try { result=verifyTotp({secret,code,nowMs:time,lastAcceptedCounter:user.lastTotpCounter}); }
+    finally { secret.fill(0); }
+    if (result.status !== TOTP_VERIFICATION_STATUS.ACCEPTED || !this.store.advanceTotp(user.id,result.counter)) {
+      recordLoginFailure(this.loginFailures, failureKey, time);
+      throw new SafeError('INVALID_CREDENTIALS','Invalid credentials',401);
+    }
+    this.loginFailures.delete(failureKey);
+    const session=issueOpaqueToken(OPAQUE_TOKEN_PURPOSE.SESSION); const csrf=issueOpaqueToken(OPAQUE_TOKEN_PURPOSE.CSRF);
+    this.store.transaction(()=>{
+      this.store.insertSession({tokenHash:session.tokenHash,userId:user.id,csrfHash:csrf.tokenHash,mfaAt:time,expiresAt:time+this.config.sessionIdleMs,absoluteExpiresAt:time+this.config.sessionAbsoluteMs});
+      this.store.appendAudit({actorId:user.id,action:'LOGIN',resourceType:'session',resourceId:session.tokenHash,outcome:'SUCCEEDED',details:{}});
+    });
     return Object.freeze({sessionToken:session.token,csrfToken:csrf.token,user:publicUser(user),expiresAt:time+this.config.sessionIdleMs});
   }
-  session(token) { if (typeof token !== 'string') return null; const hash=hashOpaqueToken(token,OPAQUE_TOKEN_PURPOSE.SESSION); return this.store.session(hash,nowMs(this.clock)); }
+  session(token) {
+    if (typeof token !== 'string') return null;
+    try {
+      const hash=hashOpaqueToken(token,OPAQUE_TOKEN_PURPOSE.SESSION);
+      return this.store.session(hash,nowMs(this.clock));
+    } catch {
+      return null;
+    }
+  }
   authenticate(token) { const session=this.session(token); if (!session || session.user.disabledAt!==null) throw new SafeError('AUTHENTICATION_REQUIRED','Authentication is required.',401); return session; }
   recoverSession(session) { const csrf=issueOpaqueToken(OPAQUE_TOKEN_PURPOSE.CSRF); const time=nowMs(this.clock); if(!this.store.rotateSessionCsrf(session.tokenHash,session.csrfHash,csrf.tokenHash,time)) throw new SafeError('SESSION_CHANGED','The session changed during recovery.',409); return Object.freeze({user:publicUser(session.user),csrfToken:csrf.token,expiresAt:session.expiresAt}); }
   requireMutation(session, csrf, origin, expectedOrigin) { if (!verifyOpaqueTokenHash(csrf,session.csrfHash,OPAQUE_TOKEN_PURPOSE.CSRF)) throw new SafeError('FORBIDDEN','CSRF validation failed.',403); if (origin!==expectedOrigin) throw new SafeError('FORBIDDEN','Origin validation failed.',403); }

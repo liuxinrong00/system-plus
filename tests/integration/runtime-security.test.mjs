@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { request } from 'node:http';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,6 +20,22 @@ const validProduction = Object.freeze({
   sessionCookieSecure: true,
   origin: 'https://system-plus.example',
 });
+
+function postJson(url, headers, body = '{}') {
+  const target = new URL(url);
+  return new Promise((resolve, reject) => {
+    const pending = request({
+      hostname:target.hostname, port:target.port, path:target.pathname, method:'POST',
+      headers:{...headers,'content-length':Buffer.byteLength(body)},
+    }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('end', () => resolve({status:response.statusCode,body:JSON.parse(Buffer.concat(chunks).toString('utf8'))}));
+    });
+    pending.on('error', reject);
+    pending.end(body);
+  });
+}
 
 test('loopback HTTP is safe by default', () => {
   const ipv4 = validateRuntimeTransport({ host: '127.0.0.1', port: 3100 });
@@ -76,24 +93,22 @@ test('production cookies stay Secure and mutation origin is fixed', async (t) =>
     body:JSON.stringify({username:'transport',password:'transport test password',totp:enrollment.currentCode}),
   });
   const loginBody = await login.json();
-  const cookie = login.headers.get('set-cookie');
-  assert.match(cookie, /; Secure;/);
-  assert.match(cookie, /; HttpOnly;/);
-  assert.match(cookie, /; SameSite=Strict$/);
+  const setCookie = login.headers.get('set-cookie');
+  assert.match(setCookie, /; Secure;/);
+  assert.match(setCookie, /; HttpOnly;/);
+  assert.match(setCookie, /; SameSite=Strict$/);
+  const cookie = setCookie.split(';', 1)[0];
 
   const mutationHeaders = {
+    host:new URL(validProduction.origin).host,
     cookie,
     'content-type':'application/json',
     'x-csrf-token':loginBody.data.csrfToken,
     'idempotency-key':randomUUID(),
   };
-  const denied = await fetch(`${url}/api/v1/operations`, {
-    method:'POST', headers:{...mutationHeaders,origin:'https://attacker.example'}, body:'{}',
-  });
+  const denied = await postJson(`${url}/api/v1/operations`, {...mutationHeaders,origin:'https://attacker.example'});
   assert.equal(denied.status,403);
-  const acceptedOrigin = await fetch(`${url}/api/v1/operations`, {
-    method:'POST', headers:{...mutationHeaders,origin:validProduction.origin,'idempotency-key':randomUUID()}, body:'{}',
-  });
+  const acceptedOrigin = await postJson(`${url}/api/v1/operations`, {...mutationHeaders,origin:validProduction.origin,'idempotency-key':randomUUID()});
   assert.notEqual(acceptedOrigin.status,403);
 
   const logout = await fetch(`${url}/api/v1/auth/logout`, { method:'POST', headers:{cookie} });
