@@ -36,7 +36,7 @@ async function fixture(t,overrides={}) {
   const tokenPath=join(root,'admin.token');
   const targetPath=join(root,'targets.json');
   const databasePath=join(root,'system-plus.sqlite');
-  await writeFile(tokenPath,ADMIN_CANARY);
+  await writeFile(tokenPath,ADMIN_CANARY,{mode:0o600});
   await writeFile(targetPath,JSON.stringify({version:1,targets:[{
     id:'instance-a',alias:'Mock NewAPI',adminTokenFile:'admin.token',adminUserId:'1',
     addressPolicy:{baseUrl:mock.baseUrl,testMode:true,allowHttpInTest:true,allowNonPublicInTest:false,allowedAddresses:[denyDestination?'203.0.113.10':'127.0.0.1'],allowedCidrs:[]},

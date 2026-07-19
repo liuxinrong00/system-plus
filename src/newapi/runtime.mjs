@@ -6,6 +6,7 @@ import { createNewApiHttpClient } from './client.mjs';
 import { compileCapabilityProfile } from './profile.mjs';
 import { isLoopbackHost } from '../config/runtime.mjs';
 import { SafeError } from '../shared/core.mjs';
+import { readSecretFile } from '../config/secret-file.mjs';
 
 const ROOT_KEYS = new Set(['version','targets']);
 const TARGET_KEYS = new Set(['id','alias','adminTokenFile','adminUserId','addressPolicy','profile','clientLimits']);
@@ -59,8 +60,11 @@ export async function createTargetRegistry(config) {
       if(typeof input.adminTokenFile!=='string'||input.adminTokenFile.length<1)throw new SafeError('TARGET_CONFIG_INVALID','Target administrator secret file is required.',503);
       const addressInput=exactRecord(input.addressPolicy,new Set(['baseUrl','allowHttpInTest','allowNonPublicInTest','testMode','allowedAddresses','allowedCidrs']),'Target address policy');
       if(addressInput.testMode===true&&(config.production===true||!isLoopbackHost(config.host)))throw new SafeError('TARGET_CONFIG_INVALID','Test target policy is limited to loopback development.',503);
-      const adminToken=await readFile(resolve(dirname(configPath),input.adminTokenFile));
-      if(adminToken.length<1||adminToken.length>64*1024||adminToken.includes(0x0a)||adminToken.includes(0x0d)){
+      const adminToken=await readSecretFile(resolve(dirname(configPath),input.adminTokenFile),{
+        minBytes:1,maxBytes:64*1024,errorCode:'TARGET_SECRET_INVALID',
+        errorMessage:'Target administrator secret must be a bounded owner-only regular file.',
+      });
+      if(adminToken.includes(0x0a)||adminToken.includes(0x0d)){
         adminToken.fill(0);
         throw new SafeError('TARGET_SECRET_INVALID','Target administrator secret is invalid.',503);
       }
