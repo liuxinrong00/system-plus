@@ -53,7 +53,7 @@ export async function readBoundedBytes(request, options) {
     returned = true;
     return owned.subarray(0, offset);
   } finally {
-    if (!returned || options.sensitive !== true) owned.fill(0);
+    if (!returned) owned.fill(0);
   }
 }
 
