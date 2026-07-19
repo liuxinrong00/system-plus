@@ -15,7 +15,7 @@ This directory contains guidelines for backend development. Fill in each file wi
 | Guide | Description | Status |
 |-------|-------------|--------|
 | [Directory Structure](./directory-structure.md) | Module organization and file layout | To fill |
-| [Database Guidelines](./database-guidelines.md) | ORM patterns, queries, migrations | To fill |
+| [Database Guidelines](./database-guidelines.md) | SQLite CAS, session rotation, and persistence contracts | Documented |
 | [Error Handling](./error-handling.md) | SafeError/problem contracts and unavailable capability semantics | Documented |
 | [Quality Guidelines](./quality-guidelines.md) | Runtime transport, origin, proxy, and cookie safety contracts | Documented |
 | [Logging Guidelines](./logging-guidelines.md) | Structured logging, log levels | To fill |
