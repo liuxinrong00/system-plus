@@ -1,51 +1,38 @@
-# State Management
+# Frontend State Management
 
-> How state is managed in this project.
+## Server-State Presentation
 
----
+The dependency-free console keeps session and CSRF values in module memory and treats every route result as one explicit server-state presentation. HTTP problem classification is owned by `src/web/state.mjs:classifyHttpProblem`; pages must not duplicate status/code switches.
 
-## Overview
+## Collection States
 
-<!--
-Document your project's state management conventions here.
+- `ready`: authoritative rows exist.
+- `empty`: an authoritative successful collection contains zero rows.
+- `capability-unavailable`: the server returns `CAPABILITY_UNAVAILABLE`; no data source is connected.
+- `unavailable`: a connected service or observation source cannot currently answer.
+- `error`: another request failure occurred.
 
-Questions to answer:
-- What state management solution do you use?
-- How is local vs global state decided?
-- How do you handle server state?
-- What are the patterns for derived state?
--->
+`capability-unavailable`, `empty`, and `unavailable` are not interchangeable. Operators use the distinction to decide whether to configure a capability, accept a real empty inventory, or investigate a failed observation.
 
-(To be filled by the team)
+## Required Pattern
 
----
+```js
+const presentation = classifyHttpProblem(problem.status, problem.code);
+node.dataset.state = presentation.key;
+```
 
-## State Categories
+Render the classifier's bounded copy. Do not render raw upstream error text. Retain `role="status"` or an equivalent accessible announcement for page-level state.
 
-<!-- Local state, global state, server state, URL state -->
+## Forbidden Pattern
 
-(To be filled by the team)
+```js
+// Wrong: every failure looks like missing records.
+const rows = response.ok ? await response.json() : [];
+```
 
----
+## Tests
 
-## When to Use Global State
-
-<!-- Criteria for promoting state to global -->
-
-(To be filled by the team)
-
----
-
-## Server State
-
-<!-- How server data is cached and synchronized -->
-
-(To be filled by the team)
-
----
-
-## Common Mistakes
-
-<!-- State management mistakes your team has made -->
-
-(To be filled by the team)
+- Pure contract test: `501 + CAPABILITY_UNAVAILABLE` maps to `capability-unavailable`.
+- Browser smoke: authenticated navigation exposes `data-state="capability-unavailable"` and the dedicated heading/message.
+- Empty-state test: successful `[]` remains `empty` and does not show an error.
+- Observation-failure test: `503` maps to `unavailable`, not capability setup.

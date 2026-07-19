@@ -101,6 +101,7 @@ const PROBLEM_COPY = Object.freeze({
   conflict: Object.freeze({ title: 'State changed', message: 'The resource changed since it was loaded. Refresh before deciding what to do next.', tone: 'warning', icon: '!' }),
   'rate-limited': Object.freeze({ title: 'Request rate limited', message: 'Backing off; key unchanged. Wait for the displayed retry window before refreshing.', tone: 'warning', icon: '!' }),
   unavailable: Object.freeze({ title: 'Service unavailable', message: 'System Plus cannot complete this request right now. No change has been assumed.', tone: 'danger', icon: '×' }),
+  'capability-unavailable': Object.freeze({ title: 'Capability unavailable', message: 'This view is not connected to an observation source yet. No empty result has been assumed.', tone: 'warning', icon: '!' }),
   validation: Object.freeze({ title: 'Check the highlighted fields', message: 'One or more values were not accepted.', tone: 'warning', icon: '!' }),
   'expired-plan': Object.freeze({ title: 'Plan expired', message: 'This immutable plan can no longer be approved or applied. Create and review a new plan.', tone: 'warning', icon: '!' }),
   'outcome-unknown': Object.freeze({ title: 'Outcome unknown', message: 'The external result is ambiguous. Do not retry. Reconcile observed state before another mutation.', tone: 'danger', icon: '?' }),
@@ -117,7 +118,8 @@ const PROBLEM_COPY = Object.freeze({
 export function classifyHttpProblem(status, code = '') {
   const normalizedCode = typeof code === 'string' ? code.trim().toUpperCase() : '';
   let key = 'error';
-  if (normalizedCode === 'PLAN_EXPIRED' || normalizedCode === 'EXPIRED_PLAN') key = 'expired-plan';
+  if (normalizedCode === 'CAPABILITY_UNAVAILABLE') key = 'capability-unavailable';
+  else if (normalizedCode === 'PLAN_EXPIRED' || normalizedCode === 'EXPIRED_PLAN') key = 'expired-plan';
   else if (normalizedCode === 'OUTCOME_UNKNOWN' || normalizedCode === 'AMBIGUOUS_OUTCOME') key = 'outcome-unknown';
   else if (normalizedCode === 'RECONCILIATION_REQUIRED') key = 'reconciliation-required';
   else {
