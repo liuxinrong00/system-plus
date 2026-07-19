@@ -56,11 +56,16 @@ export class SystemService {
     this.loginFailures = new Map();
     this.config=Object.freeze({ sessionIdleMs:config.sessionIdleMs ?? 30*60_000, sessionAbsoluteMs:config.sessionAbsoluteMs ?? 8*60*60_000, reauthMs:config.reauthMs ?? 5*60_000, planMs:config.planMs ?? 60*60_000 });
   }
+
+  close() {
+    this.authRoot.fill(0);
+    this.fingerprintKey.fill(0);
+  }
   async createUser({ username, displayName, password, roles }) {
     requireString(username,'username',64); requireString(displayName,'displayName',100);
     if (!Array.isArray(roles)||roles.length===0||roles.some((role)=>!ROLES.has(role))) throw new SafeError('VALIDATION_ERROR','Roles are invalid');
-    const id=newId(); const passwordRecord=await hashPassword(password); const user=this.store.createUser({id,username,displayName,passwordRecord,roles:[...new Set(roles)].sort()});
-    this.store.transaction(()=>this.store.appendAudit({action:'USER_CREATED',resourceType:'user',resourceId:id,outcome:'SUCCEEDED',details:{roles:user.roles}}));
+    const id=newId(); const passwordRecord=await hashPassword(password);
+    const user=this.store.createUser({id,username,displayName,passwordRecord,roles:[...new Set(roles)].sort()});
     return publicUser(user);
   }
   enrollment(userId) { const secret=deriveTotpSecret(this.authRoot,userId); try { return Object.freeze({userId,secret:secret.toString('base64'),currentCode:generateTotp(secret)}); } finally { secret.fill(0); } }

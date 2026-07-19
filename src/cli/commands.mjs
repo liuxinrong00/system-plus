@@ -1,12 +1,13 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { dirname, join, relative, resolve } from "node:path";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { rename, rm } from "node:fs/promises";
 import { CLI_USAGE, parseRoles } from "./arguments.mjs";
 import { CliError, CliUsageError, commandFailure } from "./errors.mjs";
 import {
   absoluteOperatorPath,
   assertPathAbsent,
   createPrivateDirectory,
+  ensurePrivateDirectory,
   prepareRuntimeStage,
   writePrivateFile,
   writePrivateJson,
@@ -266,7 +267,7 @@ async function addUser(options, ports) {
 
   const enrollmentPath = absoluteOperatorPath(options["enrollment-file"], "enrollment file");
   await assertPathAbsent(enrollmentPath, "The enrollment file already exists; user creation refused.");
-  await createPrivateDirectory(dirname(enrollmentPath));
+  await ensurePrivateDirectory(dirname(enrollmentPath));
 
   const identity = validateIdentity(await callPort(
     ports,
