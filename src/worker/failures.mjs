@@ -69,9 +69,6 @@ function boundedRetryAfter(value) {
 /** Reads only closed classifier fields. Raw messages, bodies, and headers are ignored. */
 export function classifyFailure(error) {
   if (error && typeof error === "object") {
-    if (error.requestBytesSent === true && error.outcomeKnown !== true) {
-      return FAILURE_CLASSES.OUTCOME_UNKNOWN;
-    }
     const status = Number(error.status ?? error.statusCode);
     if (status === 401) return FAILURE_CLASSES.AUTHENTICATION;
     if (status === 403) return FAILURE_CLASSES.AUTHORIZATION;
@@ -81,6 +78,9 @@ export function classifyFailure(error) {
       if (typeof candidate !== "string") continue;
       const normalized = candidate.toUpperCase().replaceAll("-", "_");
       if (ALIASES.has(normalized)) return ALIASES.get(normalized);
+    }
+    if (error.requestBytesSent === true && error.outcomeKnown !== true) {
+      return FAILURE_CLASSES.OUTCOME_UNKNOWN;
     }
   }
   return FAILURE_CLASSES.INTERNAL;

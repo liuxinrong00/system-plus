@@ -19,14 +19,16 @@ export async function startSystem(configOverride) {
     for (const target of targets.values()) {
       store.upsertInstance(target);
     }
+    const clock=config.clock&&typeof config.clock.now==='function'?config.clock:Date;
     const executor = new OperationExecutor({
       store,
       targets,
+      clock,
       reconciliationDelayMs: Number.isInteger(config.reconciliationDelayMs) ? config.reconciliationDelayMs : 1_000,
     });
     executor.recoverExpiredLeases();
     executor.recoverPendingOperations();
-    const service = new SystemService({ store, authRoot: config.authRoot, fingerprintKey: config.fingerprintKey, executor, config });
+    const service = new SystemService({ store, authRoot: config.authRoot, fingerprintKey: config.fingerprintKey, executor, config, clock });
     const server = await startServer({ service, config });
     const workerIntervalMs = Number.isInteger(config.workerIntervalMs) && config.workerIntervalMs >= 50 && config.workerIntervalMs <= 60_000 ? config.workerIntervalMs : 250;
     let tick = Promise.resolve(null);

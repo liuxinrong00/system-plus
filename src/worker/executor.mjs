@@ -25,7 +25,7 @@ function adapterValues(plan, credential) {
 }
 
 function outcomeUnknown(error) {
-  return error?.outcome==='OUTCOME_UNKNOWN'||error?.requestBytesSent===true;
+  return error?.outcome==='OUTCOME_UNKNOWN'||(error?.outcome===undefined&&error?.requestBytesSent===true);
 }
 
 export class OperationExecutor {
@@ -99,11 +99,11 @@ export class OperationExecutor {
   }
 
   finishFailure({operationId,memberId,job,error,actorId}) {
-    const unknown=outcomeUnknown(error),time=nowMs(this.clock),failureClass=unknown?FAILURE_CLASSES.OUTCOME_UNKNOWN:classifyFailure(error);
+    const unknown=outcomeUnknown(error),time=nowMs(this.clock),failureClass=classifyFailure(error),outcomeClass=unknown?FAILURE_CLASSES.OUTCOME_UNKNOWN:failureClass;
     this.store.transaction(()=>{
       const operation=this.store.operationExecutionContext(operationId);
       const state=unknown?'OUTCOME_UNKNOWN':'FAILED_SAFE';
-      const changed=this.store.db.prepare("UPDATE operations SET state=?,stage=?,outcome_class=?,version=version+1,updated_at=? WHERE id=? AND member_id=? AND state IN ('DISPATCHING','VERIFYING')").run(state,unknown?'RECONCILIATION_REQUIRED':'FAILED_SAFE',failureClass,time,operationId,memberId).changes;
+      const changed=this.store.db.prepare("UPDATE operations SET state=?,stage=?,outcome_class=?,version=version+1,updated_at=? WHERE id=? AND member_id=? AND state IN ('DISPATCHING','VERIFYING')").run(state,unknown?'RECONCILIATION_REQUIRED':'FAILED_SAFE',outcomeClass,time,operationId,memberId).changes;
       if(changed!==1)throw new SafeError('VERSION_CONFLICT','Operation changed.',409);
       this.store.db.prepare("UPDATE members SET lifecycle='QUARANTINED',version=version+1,updated_at=? WHERE id=?").run(time,memberId);
       if(job&&!this.store.completeJob({id:job.id,workerId:job.lease_owner,generation:job.lease_generation,state:'DEAD',errorClass:failureClass,now:time}))throw new SafeError('JOB_LEASE_LOST','The execution lease was lost.',409);

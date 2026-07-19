@@ -26,13 +26,15 @@ Before network I/O, a credential operation atomically creates its local member, 
 
 Job completion is fenced by job ID, lease owner, lease generation, and `LEASED` state. Persisted observations contain only capability-profile-safe projections and provenance. Provider/Admin credentials, target URLs, raw upstream payloads, and arbitrary error text have no persistence field.
 
+Typed adapter `error.outcome` is authoritative. `requestBytesSent === true` is only a conservative fallback for errors without an explicit outcome. Operation `outcome_class` may be `OUTCOME_UNKNOWN`, while the job, alert context, and audit details retain the safe root class such as `UPSTREAM_UNAVAILABLE` or `INCOMPATIBLE_RESPONSE`.
+
 ### 4. Validation & Error Matrix
 
 - Missing target, write lock, or invalid target configuration -> `CAPABILITY_UNAVAILABLE` / `TARGET_CONFIG_INVALID`; no dispatch.
 - Changed pool/member/policy/capability precondition -> `PRECONDITION_CHANGED`; operation remains approved.
 - Verified mutation and observation -> operation/job `SUCCEEDED`, member projection and observation committed together.
-- Failure with `requestBytesSent !== true` -> `FAILED_SAFE`; no reconciliation job.
-- Failure with possible transmitted bytes -> `OUTCOME_UNKNOWN`; enqueue exactly one reconciliation job and never repeat the mutation.
+- Explicit `FAILED_SAFE` (for example authenticated rejection, rate limiting, or channel validation) -> `FAILED_SAFE` even when request bytes were transmitted; no reconciliation job.
+- Explicit `OUTCOME_UNKNOWN`, or transmitted bytes without an explicit outcome -> `OUTCOME_UNKNOWN`; enqueue exactly one reconciliation job, retain the safe root failure class, and never repeat the mutation.
 - Reconciliation proves no external effect -> `FAILED_SAFE`.
 - Reconciliation finds a conflicting or structurally invalid projection -> `MANUAL_INTERVENTION`, quarantine the member, lock instance writes, and open a critical alert.
 - Stale lease owner/generation -> completion returns `false`; the caller must not commit a terminal operation state.
