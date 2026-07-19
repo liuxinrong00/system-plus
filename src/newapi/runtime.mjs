@@ -1,0 +1,81 @@
+import { readFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { compileTargetPolicy } from './address-policy.mjs';
+import { createNewApiAdapter } from './adapter.mjs';
+import { createNewApiHttpClient } from './client.mjs';
+import { compileCapabilityProfile } from './profile.mjs';
+import { isLoopbackHost } from '../config/runtime.mjs';
+import { SafeError } from '../shared/core.mjs';
+
+const ROOT_KEYS = new Set(['version','targets']);
+const TARGET_KEYS = new Set(['id','alias','adminTokenFile','adminUserId','addressPolicy','profile','clientLimits']);
+const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+function exactRecord(value, keys, name) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SafeError('TARGET_CONFIG_INVALID', `${name} is invalid.`, 503);
+  for (const key of Object.keys(value)) if (!keys.has(key)) throw new SafeError('TARGET_CONFIG_INVALID', `${name} contains an unsupported field.`, 503);
+  return value;
+}
+
+function boundedText(value, name, max=128) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > max) throw new SafeError('TARGET_CONFIG_INVALID', `${name} is invalid.`, 503);
+  return value;
+}
+
+export class TargetRegistry {
+  #entries;
+  #secrets;
+  #closed=false;
+
+  constructor(entries, secrets) {
+    this.#entries = new Map(entries.map((entry) => [entry.id, Object.freeze(entry)]));
+    this.#secrets = secrets;
+  }
+
+  get(instanceId) { return this.#entries.get(instanceId) ?? null; }
+  values() { return Object.freeze([...this.#entries.values()]); }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed=true;
+    for (const entry of this.#entries.values()) entry.adapter.close();
+    for (const secret of this.#secrets) secret.fill(0);
+  }
+}
+
+export async function createTargetRegistry(config) {
+  if (config.targetConfigPath === undefined || config.targetConfigPath === null) return new TargetRegistry([],[]);
+  const configPath=resolve(config.targetConfigPath);
+  const root=exactRecord(JSON.parse(await readFile(configPath,'utf8')),ROOT_KEYS,'Target configuration');
+  if (root.version!==1 || !Array.isArray(root.targets) || root.targets.length>1000) throw new SafeError('TARGET_CONFIG_INVALID','Target configuration is invalid.',503);
+  const ids=new Set(),aliases=new Set(),entries=[],secrets=[];
+  try {
+    for (const input of root.targets) {
+      exactRecord(input,TARGET_KEYS,'Target');
+      const id=boundedText(input.id,'Target id');
+      const alias=boundedText(input.alias,'Target alias',160);
+      if(!ID.test(id)||ids.has(id)||aliases.has(alias))throw new SafeError('TARGET_CONFIG_INVALID','Target identities must be unique.',503);
+      ids.add(id);aliases.add(alias);
+      if(typeof input.adminTokenFile!=='string'||input.adminTokenFile.length<1)throw new SafeError('TARGET_CONFIG_INVALID','Target administrator secret file is required.',503);
+      const addressInput=exactRecord(input.addressPolicy,new Set(['baseUrl','allowHttpInTest','allowNonPublicInTest','testMode','allowedAddresses','allowedCidrs']),'Target address policy');
+      if(addressInput.testMode===true&&(config.production===true||!isLoopbackHost(config.host)))throw new SafeError('TARGET_CONFIG_INVALID','Test target policy is limited to loopback development.',503);
+      const adminToken=await readFile(resolve(dirname(configPath),input.adminTokenFile));
+      if(adminToken.length<1||adminToken.length>64*1024||adminToken.includes(0x0a)||adminToken.includes(0x0d)){
+        adminToken.fill(0);
+        throw new SafeError('TARGET_SECRET_INVALID','Target administrator secret is invalid.',503);
+      }
+      secrets.push(adminToken);
+      const policy=compileTargetPolicy(addressInput);
+      const profile=compileCapabilityProfile(input.profile);
+      const client=createNewApiHttpClient({policy,adminToken,adminUserId:input.adminUserId,limits:input.clientLimits});
+      const adapter=createNewApiAdapter({client,profile});
+      const snapshot=adapter.getCapabilitySnapshot();
+      entries.push({id,alias,targetKey:id,adapter,capabilityHash:snapshot.capabilityHash,writesLockedReason:snapshot.writesLockedReason});
+    }
+    return new TargetRegistry(entries,secrets);
+  } catch(error) {
+    for(const entry of entries)entry.adapter.close();
+    for(const secret of secrets)secret.fill(0);
+    throw error;
+  }
+}

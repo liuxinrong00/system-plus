@@ -29,6 +29,17 @@ const ALIASES = new Map([
   ["OUTCOME_UNKNOWN", FAILURE_CLASSES.OUTCOME_UNKNOWN],
   ["AMBIGUOUS", FAILURE_CLASSES.OUTCOME_UNKNOWN],
   ["CAPABILITY_DISABLED", FAILURE_CLASSES.CAPABILITY_DISABLED],
+  ["NEWAPI_AUTH", FAILURE_CLASSES.AUTHENTICATION],
+  ["NEWAPI_RATE_LIMIT", FAILURE_CLASSES.RATE_LIMITED],
+  ["NEWAPI_UNAVAILABLE", FAILURE_CLASSES.UPSTREAM_UNAVAILABLE],
+  ["NEWAPI_TIMEOUT", FAILURE_CLASSES.UPSTREAM_UNAVAILABLE],
+  ["NEWAPI_INCOMPATIBLE", FAILURE_CLASSES.INCOMPATIBLE_RESPONSE],
+  ["NEWAPI_RESPONSE_LIMIT", FAILURE_CLASSES.INCOMPATIBLE_RESPONSE],
+  ["NEWAPI_PROFILE_INVALID", FAILURE_CLASSES.INCOMPATIBLE_RESPONSE],
+  ["NEWAPI_CHANNEL_FAILURE", FAILURE_CLASSES.CHANNEL_FAILURE],
+  ["NEWAPI_LOW_BALANCE", FAILURE_CLASSES.LOW_BALANCE],
+  ["NEWAPI_DRIFT", FAILURE_CLASSES.DRIFT],
+  ["NEWAPI_DESTINATION_DENIED", FAILURE_CLASSES.CAPABILITY_DISABLED],
 ]);
 
 export class WorkerFailure extends Error {
@@ -58,9 +69,6 @@ function boundedRetryAfter(value) {
 /** Reads only closed classifier fields. Raw messages, bodies, and headers are ignored. */
 export function classifyFailure(error) {
   if (error && typeof error === "object") {
-    if (error.requestBytesSent === true && error.outcomeKnown !== true) {
-      return FAILURE_CLASSES.OUTCOME_UNKNOWN;
-    }
     const status = Number(error.status ?? error.statusCode);
     if (status === 401) return FAILURE_CLASSES.AUTHENTICATION;
     if (status === 403) return FAILURE_CLASSES.AUTHORIZATION;
@@ -70,6 +78,9 @@ export function classifyFailure(error) {
       if (typeof candidate !== "string") continue;
       const normalized = candidate.toUpperCase().replaceAll("-", "_");
       if (ALIASES.has(normalized)) return ALIASES.get(normalized);
+    }
+    if (error.requestBytesSent === true && error.outcomeKnown !== true) {
+      return FAILURE_CLASSES.OUTCOME_UNKNOWN;
     }
   }
   return FAILURE_CLASSES.INTERNAL;

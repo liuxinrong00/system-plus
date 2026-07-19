@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node src/main.mjs",
     "cli": "node src/cli/main.mjs",
-    "test": "node --test tests/integration/server.test.mjs tests/integration/lifecycle.test.mjs tests/integration/runtime-security.test.mjs tests/integration/session-recovery.test.mjs",
+    "test": "node --test tests/integration/server.test.mjs tests/integration/lifecycle.test.mjs tests/integration/runtime-security.test.mjs tests/integration/session-recovery.test.mjs tests/integration/newapi-contracts.test.mjs tests/integration/execution.test.mjs",
     "clean-test": "node scripts/clean-test.mjs",
     "build": "node scripts/build.mjs",
     "verify-build": "node scripts/verify-build.mjs",
