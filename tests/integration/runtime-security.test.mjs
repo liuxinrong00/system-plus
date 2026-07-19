@@ -50,6 +50,8 @@ test('explicit reverse-proxy TLS configuration is accepted', () => {
   assert.equal(config.sessionCookieSecure, true);
   assert.equal(config.tlsTermination, 'trusted-reverse-proxy');
   assert.equal(config.trustProxyHeaders, false);
+  const loopbackProxy = validateRuntimeTransport({...validProduction,host:'127.0.0.1',port:3100});
+  assert.equal(loopbackProxy.origin,'https://system-plus.example');
 });
 
 test('production cookies stay Secure and mutation origin is fixed', async (t) => {

@@ -38,7 +38,7 @@ function originHost(url) {
     : url.hostname.toLowerCase();
 }
 
-function normalizeOrigin(value, host, port, loopback) {
+function normalizeOrigin(value, host, port, loopback, production) {
   const input = value ?? (loopback ? `http://${host.includes(':') ? `[${host}]` : host}:${port}` : null);
   if (typeof input !== 'string') invalidTransport('A fixed trusted origin is required.');
   let url;
@@ -46,7 +46,7 @@ function normalizeOrigin(value, host, port, loopback) {
   if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
     invalidTransport('The trusted origin must be an HTTP(S) origin without credentials, path, query, or fragment.');
   }
-  if (loopback && originHost(url) !== host) invalidTransport('A loopback development origin must match the listen host.');
+  if (loopback && !production && originHost(url) !== host) invalidTransport('A loopback development origin must match the listen host.');
   return url.origin;
 }
 
@@ -59,7 +59,7 @@ export function validateRuntimeTransport(configured = {}) {
   const tlsTermination = configured.tlsTermination ?? 'none';
   const trustProxyHeaders = configured.trustProxyHeaders === true;
   const sessionCookieSecure = configured.sessionCookieSecure ?? false;
-  const origin = normalizeOrigin(configured.origin, host, port, loopback);
+  const origin = normalizeOrigin(configured.origin, host, port, loopback, production);
   const originProtocol = new URL(origin).protocol;
 
   if (trustProxyHeaders) invalidTransport('Proxy headers are not trusted; configure the fixed origin instead.');
