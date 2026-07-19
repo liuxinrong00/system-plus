@@ -1,51 +1,62 @@
-# Error Handling
+# Backend Error Handling
 
-> How errors are handled in this project.
+## Scenario: Unavailable Control-Plane Capability
 
----
+### 1. Scope / Trigger
 
-## Overview
+Use this contract when a versioned API route is intentionally present but its authoritative data source or execution capability is not wired. Never return an empty success value to represent missing implementation.
 
-<!--
-Document your project's error handling conventions here.
+### 2. Signatures
 
-Questions to answer:
-- What error types do you define?
-- How are errors propagated?
-- How are errors logged?
-- How are errors returned to clients?
--->
+- Route handler: `throw new SafeError('CAPABILITY_UNAVAILABLE', message, 501)`.
+- Problem response: HTTP `501`, `Content-Type: application/problem+json`.
 
-(To be filled by the team)
+### 3. Contracts
 
----
+```json
+{
+  "type": "urn:system-plus:problem:capability_unavailable",
+  "title": "The instances capability is not available.",
+  "status": 501,
+  "detail": "The instances capability is not available.",
+  "code": "CAPABILITY_UNAVAILABLE",
+  "requestId": "<uuid>"
+}
+```
 
-## Error Types
+`SafeError` messages are response-safe by definition. Unknown exceptions always become generic `INTERNAL_ERROR` responses and lose their original message, stack, cause, and metadata.
 
-<!-- Custom error classes/types -->
+### 4. Validation & Error Matrix
 
-(To be filled by the team)
+- Authoritative query implemented, zero rows → `200` with the normal empty collection contract.
+- Route exists, data source not connected → `501 CAPABILITY_UNAVAILABLE`.
+- Connected observation fails → its typed safe upstream/observation error; never rewrite it as empty or unavailable implementation.
+- Unknown exception → `500 INTERNAL_ERROR` with generic detail.
 
----
+### 5. Good/Base/Bad Cases
 
-## Error Handling Patterns
+- Good: persisted query returns traceable records and source timestamps.
+- Base: persisted query returns a real empty collection.
+- Bad: placeholder route returns `[]` before any repository/adapter query exists.
 
-<!-- Try-catch patterns, error propagation -->
+### 6. Tests Required
 
-(To be filled by the team)
+- Authenticate, call every affected route, assert status, media type, stable code, bounded safe detail, and request ID.
+- Assert the frontend classifies `CAPABILITY_UNAVAILABLE` separately from successful empty data and `503` observation failure.
+- Assert an unknown thrown `Error` does not expose its message.
 
----
+### 7. Wrong vs Correct
 
-## API Error Responses
+#### Wrong
 
-<!-- Standard error response format -->
+```js
+if (unimplemented) sendJson(res, 200, [], requestId);
+```
 
-(To be filled by the team)
+#### Correct
 
----
-
-## Common Mistakes
-
-<!-- Error handling mistakes your team has made -->
-
-(To be filled by the team)
+```js
+if (unimplemented) {
+  throw new SafeError('CAPABILITY_UNAVAILABLE', 'The jobs capability is not available.', 501);
+}
+```

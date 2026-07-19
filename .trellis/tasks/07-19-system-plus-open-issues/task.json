@@ -1,0 +1,32 @@
+{
+  "id": "system-plus-open-issues",
+  "name": "system-plus-open-issues",
+  "title": "Implement all open system-plus issues",
+  "description": "",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "liuxinrong00",
+  "assignee": "liuxinrong00",
+  "createdAt": "2026-07-19",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "master",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "07-19-issue-1-query-capabilities",
+    "07-19-issue-2-transport-security",
+    "07-19-issue-3-newapi-e2e",
+    "07-19-issue-4-csrf-recovery",
+    "07-19-issue-5-newapi-execution"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}
