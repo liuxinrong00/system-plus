@@ -24,7 +24,7 @@ export function createApp({service,config}){return createServer(async(req,res)=>
 const sub=`/${parts.slice(2).join('/')}`;
 if(req.method==='POST'&&sub==='/auth/login'){const data=await json(req);const result=await service.login(data);res.setHeader('Set-Cookie',serializeCookie('sp_session',result.sessionToken,{secure:config.sessionCookieSecure===true}));sendJson(res,200,{user:result.user,csrfToken:result.csrfToken,expiresAt:result.expiresAt},requestId);return;}
 if(req.method==='POST'&&sub==='/auth/logout'){const sess=sessionFrom(req,service);service.store.revokeSession(sess.tokenHash);res.setHeader('Set-Cookie',clearCookie('sp_session',{secure:config.sessionCookieSecure===true}));sendJson(res,200,{signedOut:true},requestId);return;}
-if(req.method==='GET'&&sub==='/auth/session'){const sess=sessionFrom(req,service);sendJson(res,200,{user:sess.user,csrfToken:'session-bound-token-unavailable'},requestId);return;}
+if(req.method==='GET'&&sub==='/auth/session'){const sess=sessionFrom(req,service);sendJson(res,200,service.recoverSession(sess),requestId);return;}
 const sess=sessionFrom(req,service);if(req.method==='GET'&&sub==='/dashboard'){sendJson(res,200,service.dashboard(),requestId);return;}
 if(req.method==='GET'&&sub==='/pools'){sendJson(res,200,service.store.listPools(),requestId);return;}
 if(req.method==='GET'&&sub==='/members'){sendJson(res,200,service.store.listMembers(),requestId);return;}
