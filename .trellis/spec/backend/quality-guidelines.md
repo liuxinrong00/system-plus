@@ -1,51 +1,68 @@
-# Quality Guidelines
+# Backend Quality Guidelines
 
-> Code quality standards for backend development.
+## Scenario: Runtime Transport Boundary
 
----
+### 1. Scope / Trigger
 
-## Overview
+Apply this contract whenever startup host, origin, TLS termination, proxy trust, or session-cookie policy changes. System Plus serves HTTP directly; non-loopback exposure is allowed only behind an explicitly declared trusted reverse proxy that terminates TLS.
 
-<!--
-Document your project's quality standards here.
+### 2. Signatures
 
-Questions to answer:
-- What patterns are forbidden?
-- What linting rules do you enforce?
-- What are your testing requirements?
-- What code review standards apply?
--->
+- `validateRuntimeTransport(config): Readonly<TransportConfig>`
+- `withValidatedTransport(config): Readonly<RuntimeConfig>`
+- Startup failure: `SafeError('INSECURE_TRANSPORT_CONFIG', safeMessage, 503)` before database/server creation.
 
-(To be filled by the team)
+### 3. Contracts
 
----
+Runtime fields:
 
-## Forbidden Patterns
+- `host: string` — literal loopback for development; any non-loopback requires production.
+- `port: integer` — `1..65535`.
+- `production: boolean`.
+- `origin: string` — exact HTTP(S) origin; no credentials, path, query, or fragment.
+- `tlsTermination: 'none' | 'trusted-reverse-proxy'`.
+- `trustProxyHeaders: false` — forwarded headers do not establish origin trust.
+- `sessionCookieSecure: boolean`; production must explicitly set `true`.
 
-<!-- Patterns that should never be used and why -->
+Production cookies are serialized as `Secure; HttpOnly; SameSite=Strict; Path=/`. Logout uses identical attributes plus expiry/max-age deletion.
 
-(To be filled by the team)
+### 4. Validation & Error Matrix
 
----
+- Loopback + development + omitted origin → derive fixed `http://<host>:<port>` and allow non-Secure cookie.
+- Non-loopback + non-production → `INSECURE_TRANSPORT_CONFIG`.
+- Production + TLS mode other than `trusted-reverse-proxy` → reject.
+- Production + non-HTTPS/missing origin → reject.
+- Production + `sessionCookieSecure !== true` → reject.
+- `trustProxyHeaders === true` → reject; configure exact `origin` instead.
+- Mutation Origin differs from configured origin → `403 FORBIDDEN`.
 
-## Required Patterns
+### 5. Good/Base/Bad Cases
 
-<!-- Patterns that must always be used -->
+- Good production: non-loopback bind, fixed HTTPS origin, declared trusted reverse-proxy TLS, Secure cookie, proxy headers ignored.
+- Base development: `127.0.0.1` or `::1`, fixed derived HTTP origin, non-Secure cookie.
+- Bad: `0.0.0.0` with default/development mode or request-Host-derived origin.
 
-(To be filled by the team)
+### 6. Tests Required
 
----
+- Table-test every accepted/rejected configuration combination.
+- Call `startSystem` with an unsafe override and assert rejection occurs before listen.
+- Start a loopback development server and observe `/health/live`.
+- Login/logout under valid production policy and assert complete cookie attributes.
+- Submit a mutation with wrong and exact Origin values; only exact configured origin passes the origin gate.
 
-## Testing Requirements
+### 7. Wrong vs Correct
 
-<!-- What level of testing is expected -->
+#### Wrong
 
-(To be filled by the team)
+```js
+const expected = `http://${req.headers.host}`;
+const secure = config.production === true;
+```
 
----
+#### Correct
 
-## Code Review Checklist
-
-<!-- What reviewers should check -->
-
-(To be filled by the team)
+```js
+const config = withValidatedTransport(rawConfig);
+service.requireMutation(session, csrf, requestOrigin, config.origin);
+const cookie = serializeCookie('sp_session', token, { secure: config.sessionCookieSecure });
+```

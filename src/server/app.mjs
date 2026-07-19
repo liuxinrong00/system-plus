@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, normalize, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { SafeError, requireInteger, requireString } from '../shared/core.mjs';
+import { clearCookie, serializeCookie } from './cookies.mjs';
 
 const MIME=Object.freeze({'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.js':'text/javascript; charset=utf-8'});
 function cookies(header=''){return Object.fromEntries(header.split(';').map(v=>v.trim().split('=').map(decodeURIComponent)).filter(([k,v])=>k&&v));}
@@ -15,14 +16,14 @@ function etag(value){return `"${value}"`;}
 function version(req){const raw=req.headers['if-match'];if(typeof raw!=='string'||!/^"?\d+"?$/.test(raw))throw new SafeError('PRECONDITION_REQUIRED','If-Match is required.',428);return Number(raw.replaceAll('"',''));}
 function idempotency(req){const value=req.headers['idempotency-key'];if(typeof value!=='string'||!/^[0-9a-f-]{36}$/i.test(value))throw new SafeError('VALIDATION_ERROR','A UUID Idempotency-Key is required.');return value;}
 function sessionFrom(req,service){const token=cookies(req.headers.cookie).sp_session;return service.authenticate(token);}
-function mutation(req,service,config){const session=sessionFrom(req,service);const origin=req.headers.origin;if(typeof origin!=='string')throw new SafeError('FORBIDDEN','Origin is required.',403);const expected=config.origin??`${req.socket.encrypted?'https':'http'}://${req.headers.host}`;service.requireMutation(session,req.headers['x-csrf-token'],origin,expected);return session;}
+function mutation(req,service,config){const session=sessionFrom(req,service);const origin=req.headers.origin;if(typeof origin!=='string')throw new SafeError('FORBIDDEN','Origin is required.',403);if(typeof config.origin!=='string')throw new SafeError('INSECURE_TRANSPORT_CONFIG','A fixed trusted origin is required.',503);service.requireMutation(session,req.headers['x-csrf-token'],origin,config.origin);return session;}
 function route(path){return path.split('/').filter(Boolean);}
 async function staticFile(res,path,webRoot){const requested=path==='/'?'/index.html':path;const target=resolve(webRoot,`.${requested}`);if(!target.startsWith(resolve(webRoot)))throw new SafeError('NOT_FOUND','Not found.',404);try{const bytes=await readFile(target);security(res,false);res.statusCode=200;res.setHeader('Content-Type',MIME[extname(target)]??'application/octet-stream');res.setHeader('Cache-Control','no-store');res.end(bytes);}catch{if(!requested.includes('.')&&requested!=='/api'){const bytes=await readFile(join(webRoot,'index.html'));security(res,false);res.setHeader('Content-Type',MIME['.html']);res.end(bytes);}else throw new SafeError('NOT_FOUND','Not found.',404);}}
 
 export function createApp({service,config}){return createServer(async(req,res)=>{const requestId=randomUUID();try{const url=new URL(req.url,`http://${req.headers.host??'localhost'}`);const parts=route(url.pathname);if(url.pathname==='/health/live'){sendJson(res,200,{status:'live'},requestId);return;}if(url.pathname==='/health/ready'){sendJson(res,service.store.ready()?200:503,{status:service.store.ready()?'ready':'not-ready',setupRequired:service.dashboard().setupRequired},requestId);return;}if(!url.pathname.startsWith('/api/v1/')){await staticFile(res,url.pathname,config.webRoot);return;}
 const sub=`/${parts.slice(2).join('/')}`;
-if(req.method==='POST'&&sub==='/auth/login'){const data=await json(req);const result=await service.login(data);res.setHeader('Set-Cookie',`sp_session=${encodeURIComponent(result.sessionToken)}; HttpOnly; SameSite=Strict; Path=/${config.production?'; Secure':''}`);sendJson(res,200,{user:result.user,csrfToken:result.csrfToken,expiresAt:result.expiresAt},requestId);return;}
-if(req.method==='POST'&&sub==='/auth/logout'){const sess=sessionFrom(req,service);service.store.revokeSession(sess.tokenHash);res.setHeader('Set-Cookie','sp_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');sendJson(res,200,{signedOut:true},requestId);return;}
+if(req.method==='POST'&&sub==='/auth/login'){const data=await json(req);const result=await service.login(data);res.setHeader('Set-Cookie',serializeCookie('sp_session',result.sessionToken,{secure:config.sessionCookieSecure===true}));sendJson(res,200,{user:result.user,csrfToken:result.csrfToken,expiresAt:result.expiresAt},requestId);return;}
+if(req.method==='POST'&&sub==='/auth/logout'){const sess=sessionFrom(req,service);service.store.revokeSession(sess.tokenHash);res.setHeader('Set-Cookie',clearCookie('sp_session',{secure:config.sessionCookieSecure===true}));sendJson(res,200,{signedOut:true},requestId);return;}
 if(req.method==='GET'&&sub==='/auth/session'){const sess=sessionFrom(req,service);sendJson(res,200,{user:sess.user,csrfToken:'session-bound-token-unavailable'},requestId);return;}
 const sess=sessionFrom(req,service);if(req.method==='GET'&&sub==='/dashboard'){sendJson(res,200,service.dashboard(),requestId);return;}
 if(req.method==='GET'&&sub==='/pools'){sendJson(res,200,service.store.listPools(),requestId);return;}

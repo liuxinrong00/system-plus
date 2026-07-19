@@ -1,18 +1,94 @@
-import { mkdir, readFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { mkdir, readFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
+import { dirname, resolve } from 'node:path';
+import { SafeError } from '../shared/core.mjs';
 
-function asPort(value) { const port=Number(value); return Number.isInteger(port)&&port>0&&port<65536?port:3100; }
-async function secret(path, fallback) { try { const value=await readFile(path); if(value.length>=32) return value; } catch {} return fallback(); }
+const REVERSE_PROXY_TLS = 'trusted-reverse-proxy';
+
+function invalidTransport(message) {
+  throw new SafeError('INSECURE_TRANSPORT_CONFIG', message, 503);
+}
+
+function asPort(value) {
+  if (value === undefined || value === null || value === '') return 3100;
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) invalidTransport('The listen port is invalid.');
+  return port;
+}
+
+function normalizedHost(value) {
+  const host = value ?? '127.0.0.1';
+  if (typeof host !== 'string' || host.length === 0 || host.length > 253 || /[\s/\\]/.test(host)) {
+    invalidTransport('The listen host is invalid.');
+  }
+  return host.toLowerCase();
+}
+
+export function isLoopbackHost(value) {
+  const host = normalizedHost(value);
+  if (host === '::1') return true;
+  if (isIP(host) !== 4) return false;
+  return Number(host.split('.')[0]) === 127;
+}
+
+function originHost(url) {
+  return url.hostname.startsWith('[') && url.hostname.endsWith(']')
+    ? url.hostname.slice(1, -1).toLowerCase()
+    : url.hostname.toLowerCase();
+}
+
+function normalizeOrigin(value, host, port, loopback) {
+  const input = value ?? (loopback ? `http://${host.includes(':') ? `[${host}]` : host}:${port}` : null);
+  if (typeof input !== 'string') invalidTransport('A fixed trusted origin is required.');
+  let url;
+  try { url = new URL(input); } catch { invalidTransport('The trusted origin is invalid.'); }
+  if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    invalidTransport('The trusted origin must be an HTTP(S) origin without credentials, path, query, or fragment.');
+  }
+  if (loopback && originHost(url) !== host) invalidTransport('A loopback development origin must match the listen host.');
+  return url.origin;
+}
+
+export function validateRuntimeTransport(configured = {}) {
+  if (configured === null || typeof configured !== 'object' || Array.isArray(configured)) invalidTransport('Runtime configuration is invalid.');
+  const host = normalizedHost(configured.host);
+  const port = asPort(configured.port ?? process.env.PORT);
+  const loopback = isLoopbackHost(host);
+  const production = configured.production === true;
+  const tlsTermination = configured.tlsTermination ?? 'none';
+  const trustProxyHeaders = configured.trustProxyHeaders === true;
+  const sessionCookieSecure = configured.sessionCookieSecure ?? false;
+  const origin = normalizeOrigin(configured.origin, host, port, loopback);
+  const originProtocol = new URL(origin).protocol;
+
+  if (trustProxyHeaders) invalidTransport('Proxy headers are not trusted; configure the fixed origin instead.');
+  if (!loopback && !production) invalidTransport('Non-loopback listening requires production TLS termination.');
+  if (production && tlsTermination !== REVERSE_PROXY_TLS) invalidTransport('Production requires trusted reverse-proxy TLS termination.');
+  if (!production && tlsTermination !== 'none') invalidTransport('TLS termination may only be declared in production mode.');
+  if (production && configured.sessionCookieSecure !== true) invalidTransport('Production requires an explicit Secure session-cookie policy.');
+  if (production && originProtocol !== 'https:') invalidTransport('Production requires a fixed HTTPS origin.');
+
+  return Object.freeze({ host, port, production, tlsTermination, trustProxyHeaders: false, sessionCookieSecure, origin });
+}
+
+export function withValidatedTransport(config) {
+  return Object.freeze({ ...config, ...validateRuntimeTransport(config) });
+}
+
+async function secret(path, fallback) {
+  try { const value=await readFile(path); if(value.length>=32) return value; } catch {}
+  return fallback();
+}
 
 export async function loadRuntimeConfig(path = process.env.SYSTEM_PLUS_CONFIG) {
   const root=resolve(process.cwd(),'.runtime');
   let configured={};
-  if(path){ configured=JSON.parse(await readFile(resolve(path),'utf8')); }
+  if(path) configured=JSON.parse(await readFile(resolve(path),'utf8'));
   const dataDirectory=resolve(configured.dataDirectory??root);
   await mkdir(dataDirectory,{recursive:true});
   const secretDirectory=resolve(configured.secretDirectory??resolve(root,'secrets'));
   const authRoot=await secret(resolve(secretDirectory,'auth-root.key'),()=>randomBytes(32));
   const fingerprintKey=await secret(resolve(secretDirectory,'fingerprint.key'),()=>randomBytes(32));
-  return Object.freeze({host:configured.host??'127.0.0.1',port:asPort(configured.port??process.env.PORT),databasePath:resolve(configured.databasePath??resolve(dataDirectory,'system-plus.sqlite')),webRoot:resolve(configured.webRoot??resolve(process.cwd(),'src','web')),authRoot,fingerprintKey,production:configured.production===true,origin:configured.origin??null});
+  return withValidatedTransport({ ...configured, databasePath:resolve(configured.databasePath??resolve(dataDirectory,'system-plus.sqlite')), webRoot:resolve(configured.webRoot??resolve(process.cwd(),'src','web')), authRoot, fingerprintKey });
 }
