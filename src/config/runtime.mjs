@@ -1,8 +1,8 @@
-import { randomBytes } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { SafeError } from '../shared/core.mjs';
+import { loadOrCreateSecretFile, readSecretFile } from './secret-file.mjs';
 
 const REVERSE_PROXY_TLS = 'trusted-reverse-proxy';
 
@@ -38,7 +38,7 @@ function originHost(url) {
     : url.hostname.toLowerCase();
 }
 
-function normalizeOrigin(value, host, port, loopback) {
+function normalizeOrigin(value, host, port, loopback, production) {
   const input = value ?? (loopback ? `http://${host.includes(':') ? `[${host}]` : host}:${port}` : null);
   if (typeof input !== 'string') invalidTransport('A fixed trusted origin is required.');
   let url;
@@ -46,7 +46,7 @@ function normalizeOrigin(value, host, port, loopback) {
   if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
     invalidTransport('The trusted origin must be an HTTP(S) origin without credentials, path, query, or fragment.');
   }
-  if (loopback && originHost(url) !== host) invalidTransport('A loopback development origin must match the listen host.');
+  if (loopback && !production && originHost(url) !== host) invalidTransport('A loopback development origin must match the listen host.');
   return url.origin;
 }
 
@@ -59,7 +59,7 @@ export function validateRuntimeTransport(configured = {}) {
   const tlsTermination = configured.tlsTermination ?? 'none';
   const trustProxyHeaders = configured.trustProxyHeaders === true;
   const sessionCookieSecure = configured.sessionCookieSecure ?? false;
-  const origin = normalizeOrigin(configured.origin, host, port, loopback);
+  const origin = normalizeOrigin(configured.origin, host, port, loopback, production);
   const originProtocol = new URL(origin).protocol;
 
   if (trustProxyHeaders) invalidTransport('Proxy headers are not trusted; configure the fixed origin instead.');
@@ -76,19 +76,42 @@ export function withValidatedTransport(config) {
   return Object.freeze({ ...config, ...validateRuntimeTransport(config) });
 }
 
-async function secret(path, fallback) {
-  try { const value=await readFile(path); if(value.length>=32) return value; } catch {}
-  return fallback();
+async function secret(path, allowCreate) {
+  const options = {
+    minBytes:32, maxBytes:32,
+    errorCode:'RUNTIME_SECRET_INVALID',
+    errorMessage:'Runtime secret files must be 32-byte owner-only regular files.',
+  };
+  return allowCreate
+    ? loadOrCreateSecretFile(path, options)
+    : readSecretFile(path, options);
 }
 
 export async function loadRuntimeConfig(path = process.env.SYSTEM_PLUS_CONFIG) {
-  const root=resolve(process.cwd(),'.runtime');
-  let configured={};
-  if(path) configured=JSON.parse(await readFile(resolve(path),'utf8'));
-  const dataDirectory=resolve(configured.dataDirectory??root);
-  await mkdir(dataDirectory,{recursive:true});
-  const secretDirectory=resolve(configured.secretDirectory??resolve(root,'secrets'));
-  const authRoot=await secret(resolve(secretDirectory,'auth-root.key'),()=>randomBytes(32));
-  const fingerprintKey=await secret(resolve(secretDirectory,'fingerprint.key'),()=>randomBytes(32));
-  return withValidatedTransport({ ...configured, databasePath:resolve(configured.databasePath??resolve(dataDirectory,'system-plus.sqlite')), webRoot:resolve(configured.webRoot??resolve(process.cwd(),'src','web')), authRoot, fingerprintKey });
+  const root = resolve(process.cwd(), '.runtime');
+  const configuredRuntime = typeof path === 'string' && path.length > 0;
+  let configured = {};
+  if (configuredRuntime) configured = JSON.parse(await readFile(resolve(path), 'utf8'));
+  const dataDirectory = resolve(configured.dataDirectory ?? root);
+  await mkdir(dataDirectory, { recursive:true });
+  const secretDirectory = resolve(configured.secretDirectory ?? resolve(root, 'secrets'));
+  let authRoot;
+  let fingerprintKey;
+  try {
+    authRoot = await secret(resolve(secretDirectory, 'auth-root.key'), !configuredRuntime);
+    fingerprintKey = await secret(resolve(secretDirectory, 'fingerprint.key'), !configuredRuntime);
+    return withValidatedTransport({
+      ...configured,
+      dataDirectory,
+      secretDirectory,
+      databasePath:resolve(configured.databasePath ?? resolve(dataDirectory, 'system-plus.sqlite')),
+      webRoot:resolve(configured.webRoot ?? resolve(process.cwd(), 'src', 'web')),
+      authRoot,
+      fingerprintKey,
+    });
+  } catch (error) {
+    authRoot?.fill(0);
+    fingerprintKey?.fill(0);
+    throw error;
+  }
 }

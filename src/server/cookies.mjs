@@ -1,7 +1,7 @@
 import { HttpProblem } from './problem.mjs';
 
 const COOKIE_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const COOKIE_VALUE = /^[\x21-\x3A\x3C-\x7E]*$/;
+const COOKIE_VALUE = /^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*$/;
 
 /**
  * Parses a Cookie header without URL decoding. Duplicate names fail closed so

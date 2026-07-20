@@ -92,7 +92,7 @@ export function problemFromError(error) {
   const code = extractSafeCode(error);
   const explicitStatus = extractSafeStatus(error);
   const status = explicitStatus ?? CODE_STATUS[code] ?? inferStatusFromName(error);
-  const expose = status < 500 && isSafeApplicationError(error);
+  const expose = isSafeApplicationError(error);
   const detail = expose
     ? safeText(error.message, 240) ?? STATUS_TITLES[status]
     : status >= 500

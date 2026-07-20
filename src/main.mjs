@@ -14,6 +14,7 @@ export async function startSystem(configOverride) {
   await mkdir(dirname(config.databasePath), { recursive: true });
   const store = new Store(config.databasePath);
   let targets;
+  let service;
   try {
     targets = await createTargetRegistry(config);
     for (const target of targets.values()) {
@@ -28,7 +29,7 @@ export async function startSystem(configOverride) {
     });
     executor.recoverExpiredLeases();
     executor.recoverPendingOperations();
-    const service = new SystemService({ store, authRoot: config.authRoot, fingerprintKey: config.fingerprintKey, executor, config, clock });
+    service = new SystemService({ store, authRoot: config.authRoot, fingerprintKey: config.fingerprintKey, executor, config, clock });
     const server = await startServer({ service, config });
     const workerIntervalMs = Number.isInteger(config.workerIntervalMs) && config.workerIntervalMs >= 50 && config.workerIntervalMs <= 60_000 ? config.workerIntervalMs : 250;
     let tick = Promise.resolve(null);
@@ -44,14 +45,16 @@ export async function startSystem(configOverride) {
       if (stopped) return;
       stopped = true;
       clearInterval(timer);
-      await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-      try { await tick; } finally {
-        targets.close(); store.close(); config.authRoot.fill(0); config.fingerprintKey.fill(0);
+      try {
+        await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+        await tick;
+      } finally {
+        targets.close(); service.close(); store.close(); config.authRoot.fill(0); config.fingerprintKey.fill(0);
       }
     };
     return Object.freeze({ server, store, service, executor, targets, stop, config });
   } catch (error) {
-    targets?.close(); store.close(); config.authRoot.fill(0); config.fingerprintKey.fill(0);
+    targets?.close(); service?.close(); store.close(); config.authRoot.fill(0); config.fingerprintKey.fill(0);
     throw error;
   }
 }
