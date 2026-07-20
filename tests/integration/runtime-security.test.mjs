@@ -111,6 +111,7 @@ test('configured runtime secrets fail closed and require owner-only stable files
   assert.deepEqual(first.authRoot,second.authRoot);
   assert.deepEqual(first.fingerprintKey,second.fingerprintKey);
   first.authRoot.fill(0);first.fingerprintKey.fill(0);second.authRoot.fill(0);second.fingerprintKey.fill(0);
+
 });
 
 test('production cookies stay Secure and mutation origin is fixed', async (t) => {
