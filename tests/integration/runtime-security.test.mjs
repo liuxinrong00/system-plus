@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { request } from 'node:http';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { validateRuntimeTransport } from '../../src/config/runtime.mjs';
+import { loadRuntimeConfig, validateRuntimeTransport } from '../../src/config/runtime.mjs';
 import { Store } from '../../src/db/store.mjs';
 import { SystemService } from '../../src/services/system.mjs';
 import { createApp } from '../../src/server/app.mjs';
@@ -19,6 +20,22 @@ const validProduction = Object.freeze({
   sessionCookieSecure: true,
   origin: 'https://system-plus.example',
 });
+
+function postJson(url, headers, body = '{}') {
+  const target = new URL(url);
+  return new Promise((resolve, reject) => {
+    const pending = request({
+      hostname:target.hostname, port:target.port, path:target.pathname, method:'POST',
+      headers:{...headers,'content-length':Buffer.byteLength(body)},
+    }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('end', () => resolve({status:response.statusCode,body:JSON.parse(Buffer.concat(chunks).toString('utf8'))}));
+    });
+    pending.on('error', reject);
+    pending.end(body);
+  });
+}
 
 test('loopback HTTP is safe by default', () => {
   const ipv4 = validateRuntimeTransport({ host: '127.0.0.1', port: 3100 });
@@ -54,6 +71,49 @@ test('explicit reverse-proxy TLS configuration is accepted', () => {
   assert.equal(loopbackProxy.origin,'https://system-plus.example');
 });
 
+
+test('configured runtime secrets fail closed and require owner-only stable files', async (t) => {
+  const root=await mkdtemp(join(tmpdir(),'system-plus-secrets-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const secretDirectory=join(root,'secrets'),dataDirectory=join(root,'data'),configPath=join(root,'runtime.json');
+  await writeFile(configPath,JSON.stringify({host:'127.0.0.1',port:3100,secretDirectory,dataDirectory}));
+  await assert.rejects(loadRuntimeConfig(configPath),{code:'RUNTIME_SECRET_INVALID'});
+  await mkdir(secretDirectory,{recursive:true,mode:0o700});
+  await writeFile(join(secretDirectory,'auth-root.key'),randomBytes(32),{mode:0o600});
+  await writeFile(join(secretDirectory,'fingerprint.key'),randomBytes(32),{mode:0o600});
+  if(process.platform!=='win32'){
+    await chmod(join(secretDirectory,'auth-root.key'),0o644);
+    await assert.rejects(loadRuntimeConfig(configPath),{code:'RUNTIME_SECRET_INVALID'});
+    await chmod(join(secretDirectory,'auth-root.key'),0o600);
+  }
+  const first=await loadRuntimeConfig(configPath),second=await loadRuntimeConfig(configPath);
+  assert.deepEqual(first.authRoot,second.authRoot);
+  assert.deepEqual(first.fingerprintKey,second.fingerprintKey);
+  first.authRoot.fill(0);first.fingerprintKey.fill(0);second.authRoot.fill(0);second.fingerprintKey.fill(0);
+});
+
+
+test('configured runtime secrets fail closed and require owner-only stable files', async (t) => {
+  const root=await mkdtemp(join(tmpdir(),'system-plus-secrets-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const secretDirectory=join(root,'secrets'),dataDirectory=join(root,'data'),configPath=join(root,'runtime.json');
+  await writeFile(configPath,JSON.stringify({host:'127.0.0.1',port:3100,secretDirectory,dataDirectory}));
+  await assert.rejects(loadRuntimeConfig(configPath),{code:'RUNTIME_SECRET_INVALID'});
+  await mkdir(secretDirectory,{recursive:true,mode:0o700});
+  await writeFile(join(secretDirectory,'auth-root.key'),randomBytes(32),{mode:0o600});
+  await writeFile(join(secretDirectory,'fingerprint.key'),randomBytes(32),{mode:0o600});
+  if(process.platform!=='win32'){
+    await chmod(join(secretDirectory,'auth-root.key'),0o644);
+    await assert.rejects(loadRuntimeConfig(configPath),{code:'RUNTIME_SECRET_INVALID'});
+    await chmod(join(secretDirectory,'auth-root.key'),0o600);
+  }
+  const first=await loadRuntimeConfig(configPath),second=await loadRuntimeConfig(configPath);
+  assert.deepEqual(first.authRoot,second.authRoot);
+  assert.deepEqual(first.fingerprintKey,second.fingerprintKey);
+  first.authRoot.fill(0);first.fingerprintKey.fill(0);second.authRoot.fill(0);second.fingerprintKey.fill(0);
+
+});
+
 test('production cookies stay Secure and mutation origin is fixed', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'system-plus-transport-'));
   const store = new Store(join(root, 'data.sqlite'));
@@ -78,24 +138,22 @@ test('production cookies stay Secure and mutation origin is fixed', async (t) =>
     body:JSON.stringify({username:'transport',password:'transport test password',totp:enrollment.currentCode}),
   });
   const loginBody = await login.json();
-  const cookie = login.headers.get('set-cookie');
-  assert.match(cookie, /; Secure;/);
-  assert.match(cookie, /; HttpOnly;/);
-  assert.match(cookie, /; SameSite=Strict$/);
+  const setCookie = login.headers.get('set-cookie');
+  assert.match(setCookie, /; Secure;/);
+  assert.match(setCookie, /; HttpOnly;/);
+  assert.match(setCookie, /; SameSite=Strict$/);
+  const cookie = setCookie.split(';', 1)[0];
 
   const mutationHeaders = {
+    host:new URL(validProduction.origin).host,
     cookie,
     'content-type':'application/json',
     'x-csrf-token':loginBody.data.csrfToken,
     'idempotency-key':randomUUID(),
   };
-  const denied = await fetch(`${url}/api/v1/operations`, {
-    method:'POST', headers:{...mutationHeaders,origin:'https://attacker.example'}, body:'{}',
-  });
+  const denied = await postJson(`${url}/api/v1/operations`, {...mutationHeaders,origin:'https://attacker.example'});
   assert.equal(denied.status,403);
-  const acceptedOrigin = await fetch(`${url}/api/v1/operations`, {
-    method:'POST', headers:{...mutationHeaders,origin:validProduction.origin,'idempotency-key':randomUUID()}, body:'{}',
-  });
+  const acceptedOrigin = await postJson(`${url}/api/v1/operations`, {...mutationHeaders,origin:validProduction.origin,'idempotency-key':randomUUID()});
   assert.notEqual(acceptedOrigin.status,403);
 
   const logout = await fetch(`${url}/api/v1/auth/logout`, { method:'POST', headers:{cookie} });

@@ -36,7 +36,7 @@ async function fixture(t,overrides={}) {
   const tokenPath=join(root,'admin.token');
   const targetPath=join(root,'targets.json');
   const databasePath=join(root,'system-plus.sqlite');
-  await writeFile(tokenPath,ADMIN_CANARY);
+  await writeFile(tokenPath,ADMIN_CANARY,{mode:0o600});
   await writeFile(targetPath,JSON.stringify({version:1,targets:[{
     id:'instance-a',alias:'Mock NewAPI',adminTokenFile:'admin.token',adminUserId:'1',
     addressPolicy:{baseUrl:mock.baseUrl,testMode:true,allowHttpInTest:true,allowNonPublicInTest:false,allowedAddresses:[denyDestination?'203.0.113.10':'127.0.0.1'],allowedCidrs:[]},
@@ -60,7 +60,7 @@ async function login(f,user,password) {
   const code=f.system.service.enrollment(user.id).currentCode;
   const response=await fetch(`${f.url}/api/v1/auth/login`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:user.username,password,totp:code})});
   assert.equal(response.status,200);
-  return {cookie:response.headers.get('set-cookie'),data:(await response.json()).data};
+  return {cookie:response.headers.get('set-cookie').split(';',1)[0],data:(await response.json()).data};
 }
 
 function headers(f,auth,version,extra={}) {
@@ -202,6 +202,49 @@ test('restart converts an expired credential dispatch lease to one reconciliatio
   }finally{
     await restarted.stop();authRoot.fill(0);fingerprintKey.fill(0);
   }
+});
+
+
+test('transient reconciliation failure stays unknown and can be explicitly requeued',async(t)=>{
+  const f=await fixture(t);
+  f.mock.state.ambiguousNextCreate=true;
+  const prepared=await prepareProvision(f,{desiredEnabled:false});
+  const unknown=await applyCredential(f,prepared);
+  assert.equal(unknown.state,'OUTCOME_UNKNOWN');
+  await f.closeMock();
+  await f.system.executor.drainOnce(Date.now()+120_000);
+  const deferred=f.system.service.operation(prepared.operation.id);
+  assert.equal(deferred.state,'OUTCOME_UNKNOWN');
+  const dead=f.system.store.listJobs().find((job)=>job.operationId===prepared.operation.id&&job.kind==='RECONCILIATION');
+  assert.equal(dead.state,'DEAD');
+  f.system.service.requestReconciliation({user:f.requester,id:prepared.operation.id,version:deferred.version});
+  const requeued=f.system.store.listJobs().find((job)=>job.id===dead.id);
+  assert.equal(requeued.state,'READY');
+  assert.equal(requeued.attempts,0);
+  assert.ok(f.system.store.listAudit(100).some((event)=>event.action==='OPERATION_RECONCILIATION_DEFERRED'));
+});
+
+test('expired credential-free lease receives one bounded safe retry',async(t)=>{
+  const f=await fixture(t);
+  const prepared=await prepareProvision(f,{desiredEnabled:false});
+  await applyCredential(f,prepared);
+  const provisioned=f.system.service.operation(prepared.operation.id);
+  const planned=f.system.service.createOperation({user:f.requester,input:{type:'ENABLE_MEMBER',memberId:provisioned.member_id,reason:'recover idempotent enable'},idempotencyKey:randomUUID()});
+  const submitted=f.system.service.submit({user:f.requester,id:planned.id,version:planned.version});
+  const approved=f.system.service.approve({user:f.approver,id:planned.id,version:submitted.version,decision:'APPROVED'});
+  await f.system.service.beginApply({user:f.requester,id:planned.id,version:approved.version});
+  const now=Date.now()+1;
+  const leased=f.system.store.leaseNextJob({workerId:'worker:crashed',now,leaseMs:1});
+  assert.equal(leased.operation_id,planned.id);
+  f.system.store.db.prepare("UPDATE operations SET state='DISPATCHING',stage='EXTERNAL_DISPATCH' WHERE id=? AND state='READY'").run(planned.id);
+  f.system.store.db.prepare('UPDATE jobs SET leased_until=? WHERE id=?').run(now-1,leased.id);
+  f.system.executor.recoverExpiredLeases(now);
+  assert.equal(f.system.service.operation(planned.id).state,'READY');
+  const recovered=f.system.store.listJobs().find((job)=>job.id===leased.id);
+  assert.equal(recovered.state,'READY');
+  assert.equal(recovered.maxAttempts,2);
+  await f.system.executor.drainOnce(now);
+  assert.equal(f.system.service.operation(planned.id).state,'SUCCEEDED');
 });
 
 test('changed pool preconditions block apply before job or NewAPI dispatch',async(t)=>{

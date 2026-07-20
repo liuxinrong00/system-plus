@@ -119,19 +119,33 @@ export class OperationExecutor {
     const operation=this.store.operationExecutionContext(operationId);
     if(!operation||operation.state!=='READY'||!READY_TYPES.has(operation.type))throw new SafeError('ILLEGAL_TRANSITION','Operation is not ready for execution.',409);
     this.assertContext(operation);
-    return this.store.enqueue(createJobIntent({kind:JOB_KINDS.OPERATION_EXECUTION,instanceId:operation.instance_id,memberId:operation.member_id,operationId,runAt:nowMs(this.clock),dedupeKey:`operation:${operation.id}:ready`,maxAttempts:1}));
+    return this.store.enqueue(createJobIntent({kind:JOB_KINDS.OPERATION_EXECUTION,instanceId:operation.instance_id,memberId:operation.member_id,operationId,runAt:nowMs(this.clock),dedupeKey:`operation:${operation.id}:ready`,maxAttempts:2}));
   }
 
   async executeReadyJob(job) {
     const operation=this.store.operationExecutionContext(job.operation_id);
     if(!operation||operation.state!=='READY')return this.store.completeJob({id:job.id,workerId:job.lease_owner,generation:job.lease_generation,state:'CANCELLED'});
-    const target=this.assertContext(operation),time=nowMs(this.clock),enabled=operation.type!=='DISABLE_MEMBER';
+    const time=nowMs(this.clock),enabled=operation.type!=='DISABLE_MEMBER';
     if(operation.type==='RETIRE_MAPPING'){
       this.store.transaction(()=>{
-        this.store.db.prepare("UPDATE members SET lifecycle='RETIRED',version=version+1,updated_at=? WHERE id=? AND lifecycle='DISABLED'").run(time,operation.member_id);
-        this.store.db.prepare("UPDATE operations SET state='SUCCEEDED',stage='LOCAL_MAPPING_RETIRED',outcome_class='SUCCEEDED',version=version+1,updated_at=? WHERE id=? AND state='READY'").run(time,operation.id);
-        this.store.completeJob({id:job.id,workerId:job.lease_owner,generation:job.lease_generation,state:'SUCCEEDED',now:time});
-        this.store.appendAudit({actorId:operation.requester_id,action:'MAPPING_RETIRED',resourceType:'operation',resourceId:operation.id,operationId:operation.id,outcome:'SUCCEEDED',details:{memberId:operation.member_id}});
+        const memberChanged=this.store.db.prepare("UPDATE members SET lifecycle='RETIRED',version=version+1,updated_at=? WHERE id=? AND lifecycle='DISABLED'").run(time,operation.member_id).changes;
+        const succeeded=memberChanged===1;
+        const operationChanged=this.store.db.prepare("UPDATE operations SET state=?,stage=?,outcome_class=?,version=version+1,updated_at=? WHERE id=? AND state='READY'").run(succeeded?'SUCCEEDED':'FAILED_SAFE',succeeded?'LOCAL_MAPPING_RETIRED':'LOCAL_PRECONDITION_CHANGED',succeeded?'SUCCEEDED':FAILURE_CLASSES.DRIFT,time,operation.id).changes;
+        if(operationChanged!==1)throw new SafeError('VERSION_CONFLICT','Operation changed.',409);
+        if(!this.store.completeJob({id:job.id,workerId:job.lease_owner,generation:job.lease_generation,state:succeeded?'SUCCEEDED':'DEAD',errorClass:succeeded?null:FAILURE_CLASSES.DRIFT,now:time}))throw new SafeError('JOB_LEASE_LOST','The retirement lease was lost.',409);
+        this.store.appendAudit({actorId:operation.requester_id,action:succeeded?'MAPPING_RETIRED':'MAPPING_RETIREMENT_REJECTED',resourceType:'operation',resourceId:operation.id,operationId:operation.id,outcome:succeeded?'SUCCEEDED':'FAILED_SAFE',details:{memberId:operation.member_id}});
+      });
+      return;
+    }
+    let target;
+    try{target=this.assertContext(operation);}
+    catch(error){
+      const failureClass=classifyFailure(error);
+      this.store.transaction(()=>{
+        const operationChanged=this.store.db.prepare("UPDATE operations SET state='FAILED_SAFE',stage='PRECONDITION_REJECTED',outcome_class=?,version=version+1,updated_at=? WHERE id=? AND state='READY'").run(failureClass,time,operation.id).changes;
+        if(operationChanged!==1)throw new SafeError('VERSION_CONFLICT','Operation changed.',409);
+        if(!this.store.completeJob({id:job.id,workerId:job.lease_owner,generation:job.lease_generation,state:'DEAD',errorClass:failureClass,now:time}))throw new SafeError('JOB_LEASE_LOST','The execution lease was lost.',409);
+        this.store.appendAudit({actorId:operation.requester_id,action:'OPERATION_PRECONDITION_REJECTED',resourceType:'operation',resourceId:operation.id,operationId:operation.id,outcome:'FAILED_SAFE',details:{failureClass}});
       });
       return;
     }
@@ -145,10 +159,25 @@ export class OperationExecutor {
   }
 
   async reconcileJob(job) {
-    const operation=this.store.operationExecutionContext(job.operation_id);
-    if(!operation||!['OUTCOME_UNKNOWN','RECONCILING'].includes(operation.state)){this.store.completeJob({id:job.id,workerId:job.lease_owner,generation:job.lease_generation,state:'CANCELLED'});return;}
-    const target=this.target(operation),plan=planOf(operation),time=nowMs(this.clock);
-    this.store.db.prepare("UPDATE operations SET state='RECONCILING',stage='OBSERVING_EXTERNAL_STATE',version=version+1,updated_at=? WHERE id=? AND state='OUTCOME_UNKNOWN'").run(time,operation.id);
+    const snapshot=this.store.operationExecutionContext(job.operation_id);
+    if(!snapshot||!['OUTCOME_UNKNOWN','RECONCILING'].includes(snapshot.state)){
+      this.store.completeJob({id:job.id,workerId:job.lease_owner,generation:job.lease_generation,state:'CANCELLED'});
+      return;
+    }
+    const time=nowMs(this.clock);
+    const changed=this.store.db.prepare("UPDATE operations SET state='RECONCILING',stage='OBSERVING_EXTERNAL_STATE',version=version+1,updated_at=? WHERE id=? AND state='OUTCOME_UNKNOWN'").run(time,snapshot.id).changes;
+    if(snapshot.state==='OUTCOME_UNKNOWN'&&changed!==1){
+      this.store.completeJob({id:job.id,workerId:job.lease_owner,generation:job.lease_generation,state:'CANCELLED'});
+      return;
+    }
+    const operation=this.store.operationExecutionContext(snapshot.id);
+    let target,plan;
+    try { target=this.target(operation); plan=planOf(operation); }
+    catch(error){
+      if(error?.code==='OPERATION_INVALID')this.finishManualIntervention(operation,job,'OPERATION_INVALID',null);
+      else this.deferReconciliation(operation,job,classifyFailure(error));
+      return;
+    }
     let channelId=operation.external_channel_id??operation.member_channel_id,observed=null;
     try{
       if(channelId){observed=oneObserved((await target.adapter.queryChannel({channelId})).data);}
@@ -158,13 +187,19 @@ export class OperationExecutor {
         observed=rows.find((row)=>row&&row.name===plan.deterministicName)??null;
         if(observed)channelId=observed.id;
       }
-      if(!observed||channelId===null||channelId===undefined){this.finishReconciledFailure(operation,job,'NO_EXTERNAL_EFFECT');return;}
+      if(!observed){this.finishReconciledFailure(operation,job,'NO_EXTERNAL_EFFECT');return;}
+      if(channelId===null||channelId===undefined){this.finishManualIntervention(operation,job,'OBSERVED_CHANNEL_ID_MISSING',observed);return;}
       if(!projectionMatches(observed,projection(plan))){this.finishManualIntervention(operation,job,'OBSERVED_PROJECTION_CONFLICT',observed);return;}
       if(plan.desired.desiredEnabled){
         const enabled=await target.adapter.setChannelEnabled({channelId,enabled:true,values:{},expectedProjection:projection(plan)});
         observed=enabled.observed;
       }
-    }catch(error){const failureClass=classifyFailure(error);if(error?.code==='NEWAPI_INVALID_RESPONSE'||failureClass===FAILURE_CLASSES.DRIFT)this.finishManualIntervention(operation,job,failureClass,null);else this.finishReconciledFailure(operation,job,failureClass);return;}
+    }catch(error){
+      const failureClass=classifyFailure(error);
+      if(error?.code==='NEWAPI_INVALID_RESPONSE'||failureClass===FAILURE_CLASSES.DRIFT)this.finishManualIntervention(operation,job,failureClass,null);
+      else this.deferReconciliation(operation,job,failureClass);
+      return;
+    }
     this.finishSuccess({operationId:operation.id,memberId:operation.member_id,job,channelId,observed,capabilityHash:target.capabilityHash,actorId:null,source:'newapi-reconciliation'});
   }
 
@@ -176,6 +211,17 @@ export class OperationExecutor {
       this.store.db.prepare("UPDATE members SET lifecycle='QUARANTINED',version=version+1,updated_at=? WHERE id=?").run(time,operation.member_id);
       if(!this.store.completeJob({id:job.id,workerId:job.lease_owner,generation:job.lease_generation,state:'SUCCEEDED',errorClass:failureClass,now:time}))throw new SafeError('JOB_LEASE_LOST','The reconciliation lease was lost.',409);
       this.store.appendAudit({action:'OPERATION_RECONCILED_FAILED_SAFE',resourceType:'operation',resourceId:operation.id,operationId:operation.id,outcome:'FAILED_SAFE',details:{failureClass}});
+    });
+  }
+
+  deferReconciliation(operation,job,failureClass) {
+    const time=nowMs(this.clock);
+    this.store.transaction(()=>{
+      const changed=this.store.db.prepare("UPDATE operations SET state='OUTCOME_UNKNOWN',stage='RECONCILIATION_REQUIRED',outcome_class=?,version=version+1,updated_at=? WHERE id=? AND state='RECONCILING'").run(FAILURE_CLASSES.OUTCOME_UNKNOWN,time,operation.id).changes;
+      if(changed!==1)throw new SafeError('VERSION_CONFLICT','Operation changed.',409);
+      if(!this.store.completeJob({id:job.id,workerId:job.lease_owner,generation:job.lease_generation,state:'DEAD',errorClass:failureClass,now:time}))throw new SafeError('JOB_LEASE_LOST','The reconciliation lease was lost.',409);
+      this.store.db.prepare("UPDATE alerts SET last_seen_at=?,safe_context_json=? WHERE rule_key=? AND status='OPEN'").run(time,canonicalJson({operationId:operation.id,failureClass}),`OPERATION_OUTCOME_UNKNOWN:${operation.id}`);
+      this.store.appendAudit({action:'OPERATION_RECONCILIATION_DEFERRED',resourceType:'operation',resourceId:operation.id,operationId:operation.id,outcome:'OUTCOME_UNKNOWN',details:{failureClass}});
     });
   }
   finishManualIntervention(operation,job,reason,safeProjection) {
@@ -226,14 +272,55 @@ export class OperationExecutor {
       const credentialDispatch=job.kind===JOB_KINDS.OPERATION_EXECUTION&&operation&&CREDENTIAL_TYPES.has(operation.type)&&['DISPATCHING','VERIFYING'].includes(operation.state);
       if(credentialDispatch){
         this.store.transaction(()=>{
-          this.store.db.prepare("UPDATE jobs SET state='DEAD',lease_owner=NULL,leased_until=NULL,last_error_class=?,updated_at=? WHERE id=? AND state='LEASED' AND lease_generation=?").run(FAILURE_CLASSES.OUTCOME_UNKNOWN,now,job.id,job.lease_generation);
-          this.store.db.prepare("UPDATE operations SET state='OUTCOME_UNKNOWN',stage='RECONCILIATION_REQUIRED',outcome_class=?,version=version+1,updated_at=? WHERE id=? AND state IN ('DISPATCHING','VERIFYING')").run(FAILURE_CLASSES.OUTCOME_UNKNOWN,now,operation.id);
+          const jobChanged=this.store.db.prepare("UPDATE jobs SET state='DEAD',lease_owner=NULL,leased_until=NULL,last_error_class=?,updated_at=? WHERE id=? AND state='LEASED' AND lease_generation=?").run(FAILURE_CLASSES.OUTCOME_UNKNOWN,now,job.id,job.lease_generation).changes;
+          if(jobChanged!==1)throw new SafeError('JOB_LEASE_LOST','The execution lease changed.',409);
+          const operationChanged=this.store.db.prepare("UPDATE operations SET state='OUTCOME_UNKNOWN',stage='RECONCILIATION_REQUIRED',outcome_class=?,version=version+1,updated_at=? WHERE id=? AND state IN ('DISPATCHING','VERIFYING')").run(FAILURE_CLASSES.OUTCOME_UNKNOWN,now,operation.id).changes;
+          if(operationChanged!==1)throw new SafeError('VERSION_CONFLICT','Operation changed.',409);
           this.store.enqueue(createJobIntent({kind:JOB_KINDS.RECONCILIATION,instanceId:operation.instance_id,memberId:operation.member_id,operationId:operation.id,runAt:now+this.reconciliationDelayMs,dedupeKey:`reconcile:${operation.id}`,maxAttempts:1}));
           this.store.appendAudit({action:'EXPIRED_DISPATCH_LEASE_REQUIRES_RECONCILIATION',resourceType:'operation',resourceId:operation.id,operationId:operation.id,outcome:'OUTCOME_UNKNOWN',details:{leaseGeneration:job.lease_generation}});
         });
-      }else{
-        this.store.db.prepare("UPDATE jobs SET state='READY',lease_owner=NULL,leased_until=NULL,updated_at=? WHERE id=? AND state='LEASED' AND lease_generation=?").run(now,job.id,job.lease_generation);
+        continue;
       }
+
+      const readyExecution=job.kind===JOB_KINDS.OPERATION_EXECUTION&&operation&&READY_TYPES.has(operation.type)&&['READY','DISPATCHING'].includes(operation.state);
+      if(readyExecution){
+        const maxAttempts=Math.max(job.max_attempts,2);
+        if(job.attempts<maxAttempts){
+          this.store.transaction(()=>{
+            const jobChanged=this.store.db.prepare("UPDATE jobs SET state='READY',max_attempts=?,lease_owner=NULL,leased_until=NULL,updated_at=? WHERE id=? AND state='LEASED' AND lease_generation=?").run(maxAttempts,now,job.id,job.lease_generation).changes;
+            if(jobChanged!==1)throw new SafeError('JOB_LEASE_LOST','The execution lease changed.',409);
+            if(operation.state==='DISPATCHING'){
+              const operationChanged=this.store.db.prepare("UPDATE operations SET state='READY',stage='RECOVERED_RETRY',version=version+1,updated_at=? WHERE id=? AND state='DISPATCHING'").run(now,operation.id).changes;
+              if(operationChanged!==1)throw new SafeError('VERSION_CONFLICT','Operation changed.',409);
+            }
+            this.store.appendAudit({action:'CREDENTIAL_FREE_LEASE_RECOVERED',resourceType:'operation',resourceId:operation.id,operationId:operation.id,outcome:'RETRY_WAIT',details:{leaseGeneration:job.lease_generation}});
+          });
+        }else{
+          this.store.transaction(()=>{
+            const jobChanged=this.store.db.prepare("UPDATE jobs SET state='DEAD',lease_owner=NULL,leased_until=NULL,last_error_class=?,updated_at=? WHERE id=? AND state='LEASED' AND lease_generation=?").run(FAILURE_CLASSES.OUTCOME_UNKNOWN,now,job.id,job.lease_generation).changes;
+            if(jobChanged!==1)throw new SafeError('JOB_LEASE_LOST','The execution lease changed.',409);
+            const operationChanged=this.store.db.prepare("UPDATE operations SET state='OUTCOME_UNKNOWN',stage='RECONCILIATION_REQUIRED',outcome_class=?,version=version+1,updated_at=? WHERE id=? AND state IN ('READY','DISPATCHING')").run(FAILURE_CLASSES.OUTCOME_UNKNOWN,now,operation.id).changes;
+            if(operationChanged!==1)throw new SafeError('VERSION_CONFLICT','Operation changed.',409);
+            this.store.enqueue(createJobIntent({kind:JOB_KINDS.RECONCILIATION,instanceId:operation.instance_id,memberId:operation.member_id,operationId:operation.id,runAt:now+this.reconciliationDelayMs,dedupeKey:`reconcile:${operation.id}`,maxAttempts:1}));
+            this.store.appendAudit({action:'CREDENTIAL_FREE_RECOVERY_EXHAUSTED',resourceType:'operation',resourceId:operation.id,operationId:operation.id,outcome:'OUTCOME_UNKNOWN',details:{attempts:job.attempts}});
+          });
+        }
+        continue;
+      }
+
+      if(job.kind===JOB_KINDS.RECONCILIATION&&operation?.state==='RECONCILING'){
+        this.store.transaction(()=>{
+          const jobChanged=this.store.db.prepare("UPDATE jobs SET state='DEAD',lease_owner=NULL,leased_until=NULL,last_error_class=?,updated_at=? WHERE id=? AND state='LEASED' AND lease_generation=?").run(FAILURE_CLASSES.OUTCOME_UNKNOWN,now,job.id,job.lease_generation).changes;
+          if(jobChanged!==1)throw new SafeError('JOB_LEASE_LOST','The reconciliation lease changed.',409);
+          const operationChanged=this.store.db.prepare("UPDATE operations SET state='OUTCOME_UNKNOWN',stage='RECONCILIATION_REQUIRED',outcome_class=?,version=version+1,updated_at=? WHERE id=? AND state='RECONCILING'").run(FAILURE_CLASSES.OUTCOME_UNKNOWN,now,operation.id).changes;
+          if(operationChanged!==1)throw new SafeError('VERSION_CONFLICT','Operation changed.',409);
+          this.store.appendAudit({action:'EXPIRED_RECONCILIATION_DEFERRED',resourceType:'operation',resourceId:operation.id,operationId:operation.id,outcome:'OUTCOME_UNKNOWN',details:{leaseGeneration:job.lease_generation}});
+        });
+        continue;
+      }
+
+      const nextState=job.attempts<job.max_attempts?'READY':'DEAD';
+      this.store.db.prepare("UPDATE jobs SET state=?,lease_owner=NULL,leased_until=NULL,last_error_class=?,updated_at=? WHERE id=? AND state='LEASED' AND lease_generation=?").run(nextState,nextState==='DEAD'?FAILURE_CLASSES.OUTCOME_UNKNOWN:null,now,job.id,job.lease_generation);
     }
   }
 }

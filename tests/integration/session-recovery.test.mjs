@@ -8,8 +8,6 @@ import { Store } from '../../src/db/store.mjs';
 import { SystemService } from '../../src/services/system.mjs';
 import { createApp } from '../../src/server/app.mjs';
 
-const ORIGIN = 'https://system-plus.example';
-
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'system-plus-session-'));
   const store = new Store(join(root, 'data.sqlite'));
@@ -18,15 +16,17 @@ async function fixture(t) {
   const service = new SystemService({ store, authRoot, fingerprintKey });
   const user = await service.createUser({ username:'session-user', displayName:'Session User', password:'session test password', roles:['REQUESTER'] });
   const enrollment = service.enrollment(user.id);
-  const app = createApp({ service, config:{ webRoot:join(process.cwd(),'src','web'), origin:ORIGIN, sessionCookieSecure:true } });
+  const config = { webRoot:join(process.cwd(),'src','web'), origin:null, sessionCookieSecure:true };
+  const app = createApp({ service, config });
   await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${app.address().port}`;
+  config.origin = url;
   t.after(async () => {
     await new Promise((resolve) => app.close(resolve));
     store.close(); authRoot.fill(0); fingerprintKey.fill(0);
     await rm(root, { recursive:true, force:true });
   });
-  return { store, service, user, enrollment, url };
+  return { store, service, user, enrollment, url, origin:url };
 }
 
 async function login(f) {
@@ -36,7 +36,7 @@ async function login(f) {
     body:JSON.stringify({username:'session-user',password:'session test password',totp:f.enrollment.currentCode}),
   });
   assert.equal(response.status,200);
-  return { body:await response.json(), cookie:response.headers.get('set-cookie') };
+  return { body:await response.json(), cookie:response.headers.get('set-cookie').split(';',1)[0] };
 }
 
 function sessionToken(cookie) {
@@ -50,7 +50,7 @@ async function protectedMutation(f, cookie, csrfToken) {
     method:'POST',
     headers:{
       cookie,
-      origin:ORIGIN,
+      origin:f.origin,
       'content-type':'application/json',
       'x-csrf-token':csrfToken,
       'idempotency-key':randomUUID(),
@@ -84,7 +84,7 @@ test('compare-and-swap permits only one rotation from the same session snapshot'
   const recovered = f.service.recoverSession(firstSnapshot);
   assert.throws(() => f.service.recoverSession(racingSnapshot), { code:'SESSION_CHANGED' });
   const current = f.service.authenticate(token);
-  assert.doesNotThrow(() => f.service.requireMutation(current,recovered.csrfToken,ORIGIN,ORIGIN));
+  assert.doesNotThrow(() => f.service.requireMutation(current,recovered.csrfToken,f.origin,f.origin));
 });
 
 test('missing revoked expired and disabled sessions disclose no CSRF token', async (t) => {

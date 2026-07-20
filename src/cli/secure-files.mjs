@@ -51,6 +51,24 @@ export async function createPrivateDirectory(path) {
   await chmod(path, PRIVATE_DIRECTORY_MODE);
 }
 
+export async function ensurePrivateDirectory(path) {
+  let info;
+  try {
+    info = await lstat(path);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    const created = await mkdir(path, { recursive:true, mode:PRIVATE_DIRECTORY_MODE });
+    info = await lstat(path);
+    if (created !== undefined) await chmod(path,PRIVATE_DIRECTORY_MODE);
+  }
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    throw new CliError('DIRECTORY_UNSAFE','The enrollment directory must be a regular directory.');
+  }
+  if (process.platform !== 'win32' && (info.mode & 0o077) !== 0) {
+    throw new CliError('DIRECTORY_PERMISSIONS','The enrollment directory must be owner-only.');
+  }
+}
+
 async function writeExclusive(path, content, mode) {
   const handle = await open(
     path,
