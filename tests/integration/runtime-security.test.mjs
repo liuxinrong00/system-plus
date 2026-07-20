@@ -92,6 +92,27 @@ test('configured runtime secrets fail closed and require owner-only stable files
   first.authRoot.fill(0);first.fingerprintKey.fill(0);second.authRoot.fill(0);second.fingerprintKey.fill(0);
 });
 
+
+test('configured runtime secrets fail closed and require owner-only stable files', async (t) => {
+  const root=await mkdtemp(join(tmpdir(),'system-plus-secrets-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const secretDirectory=join(root,'secrets'),dataDirectory=join(root,'data'),configPath=join(root,'runtime.json');
+  await writeFile(configPath,JSON.stringify({host:'127.0.0.1',port:3100,secretDirectory,dataDirectory}));
+  await assert.rejects(loadRuntimeConfig(configPath),{code:'RUNTIME_SECRET_INVALID'});
+  await mkdir(secretDirectory,{recursive:true,mode:0o700});
+  await writeFile(join(secretDirectory,'auth-root.key'),randomBytes(32),{mode:0o600});
+  await writeFile(join(secretDirectory,'fingerprint.key'),randomBytes(32),{mode:0o600});
+  if(process.platform!=='win32'){
+    await chmod(join(secretDirectory,'auth-root.key'),0o644);
+    await assert.rejects(loadRuntimeConfig(configPath),{code:'RUNTIME_SECRET_INVALID'});
+    await chmod(join(secretDirectory,'auth-root.key'),0o600);
+  }
+  const first=await loadRuntimeConfig(configPath),second=await loadRuntimeConfig(configPath);
+  assert.deepEqual(first.authRoot,second.authRoot);
+  assert.deepEqual(first.fingerprintKey,second.fingerprintKey);
+  first.authRoot.fill(0);first.fingerprintKey.fill(0);second.authRoot.fill(0);second.fingerprintKey.fill(0);
+});
+
 test('production cookies stay Secure and mutation origin is fixed', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'system-plus-transport-'));
   const store = new Store(join(root, 'data.sqlite'));
