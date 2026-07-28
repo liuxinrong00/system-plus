@@ -4,14 +4,21 @@
   "private": true,
   "type": "module",
   "description": "External audited NewAPI channel-pool control plane",
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "https://github.com/liuxinrong00/system-plus.git" },
   "engines": { "node": ">=24.0.0 <25" },
   "scripts": {
     "start": "node src/main.mjs",
     "cli": "node src/cli/main.mjs",
-    "test": "node --test tests/integration/server.test.mjs tests/integration/lifecycle.test.mjs tests/integration/runtime-security.test.mjs tests/integration/session-recovery.test.mjs tests/integration/newapi-contracts.test.mjs tests/integration/execution.test.mjs",
+    "test": "node --test tests/integration/server.test.mjs tests/integration/lifecycle.test.mjs tests/integration/backup-manifest.test.mjs tests/integration/runtime-security.test.mjs tests/integration/session-recovery.test.mjs tests/integration/newapi-contracts.test.mjs tests/integration/execution.test.mjs tests/integration/cli.test.mjs tests/integration/migrations.test.mjs tests/integration/runtime-config.test.mjs tests/integration/release.test.mjs",
     "clean-test": "node scripts/clean-test.mjs",
     "build": "node scripts/build.mjs",
     "verify-build": "node scripts/verify-build.mjs",
-    "test:production": "node scripts/production-test.mjs"
+    "test:production": "node scripts/production-test.mjs",
+    "test:cli": "node --test tests/integration/cli.test.mjs",
+    "test:release": "node --test tests/integration/release.test.mjs",
+    "package-release": "node scripts/package-release.mjs",
+    "verify-release": "node scripts/verify-release.mjs",
+    "verify-sbom": "node scripts/verify-sbom.mjs"
   }
 }

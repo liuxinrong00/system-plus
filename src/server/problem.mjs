@@ -48,6 +48,7 @@ const CODE_STATUS = Object.freeze({
   VALIDATION_ERROR: 422,
   DOMAIN_VALIDATION: 422,
   SERVICE_UNAVAILABLE: 503,
+  AUTH_RATE_LIMIT_UNAVAILABLE: 503,
   NOT_READY: 503,
   NEWAPI_UNAVAILABLE: 503,
   NEWAPI_TIMEOUT: 503,
@@ -101,6 +102,7 @@ export function problemFromError(error) {
 
   return new HttpProblem(status, code, detail, {
     errors: expose ? extractFieldErrors(error) : undefined,
+    headers: expose ? extractResponseHeaders(error, code) : undefined,
   });
 }
 
@@ -158,6 +160,13 @@ function isSafeApplicationError(error) {
 function extractFieldErrors(error) {
   if (!error || typeof error !== 'object') return undefined;
   return Array.isArray(error.errors) ? error.errors : undefined;
+}
+
+function extractResponseHeaders(error, code) {
+  if (code !== 'RATE_LIMITED' || !error || typeof error !== 'object') return undefined;
+  const seconds = error.retryAfterSeconds;
+  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 3_600) return undefined;
+  return { 'Retry-After': String(seconds) };
 }
 
 function sanitizeFieldErrors(errors) {

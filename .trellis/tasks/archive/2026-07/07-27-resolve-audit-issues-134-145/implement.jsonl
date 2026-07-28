@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "SQLite migration, session CAS, and persistence contracts"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Origin, transport, cookie, and runtime safety contracts"}
+{"file": ".trellis/spec/backend/execution-guidelines.md", "reason": "External mutation fencing and reconciliation contracts"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "Server-denial and explicit UI state presentation"}

@@ -1,6 +1,7 @@
 import {
   chmod,
   lstat,
+  link,
   mkdir,
   open,
   readdir,
@@ -16,6 +17,7 @@ import { CliError, CliUsageError } from "./errors.mjs";
 const PRIVATE_FILE_MODE = 0o600;
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const PUBLIC_FILE_MODE = 0o644;
+const createdFiles = new WeakMap();
 
 export function absoluteOperatorPath(value, description = "path") {
   if (typeof value !== "string" || value.length === 0 || value.length > 32_768 || !isAbsolute(value)) {
@@ -69,35 +71,245 @@ export async function ensurePrivateDirectory(path) {
   }
 }
 
-async function writeExclusive(path, content, mode) {
-  const handle = await open(
-    path,
-    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
-    mode,
+function sameEntryIdentity(current, created) {
+  const stableIdentity = created.dev !== 0n || created.ino !== 0n;
+  const fallbackIdentity = created.birthtimeNs !== 0n;
+  return current.dev === created.dev
+    && current.ino === created.ino
+    && (stableIdentity || (fallbackIdentity && current.birthtimeNs === created.birthtimeNs));
+}
+
+function sameFileIdentity(current, created) {
+  return current.isFile()
+    && !current.isSymbolicLink()
+    && current.nlink === 1n
+    && sameEntryIdentity(current, created);
+}
+
+function sameDirectoryIdentity(current, created) {
+  return current.isDirectory()
+    && !current.isSymbolicLink()
+    && sameEntryIdentity(current, created);
+}
+
+function unsafeDirectory(path, message) {
+  return new CliError("DESTINATION_PARENT_UNSAFE", message, 1, { path });
+}
+
+async function secureParentChain(path) {
+  const parent = dirname(resolve(path));
+  const root = parse(parent).root;
+  const entries = [];
+  let current = parent;
+  let index = 0;
+  const effectiveUser = process.platform === "win32" || typeof process.geteuid !== "function"
+    ? null
+    : BigInt(process.geteuid());
+
+  while (true) {
+    let info;
+    try {
+      info = await lstat(current, { bigint: true });
+    } catch (cause) {
+      throw unsafeDirectory(current, "The destination parent chain is unavailable.", { cause });
+    }
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw unsafeDirectory(current, "The destination parent chain must contain only regular directories.");
+    }
+    if (effectiveUser !== null) {
+      const untrustedWritable = (info.mode & 0o022n) !== 0n;
+      const sticky = (info.mode & 0o1000n) !== 0n;
+      if (index === 0) {
+        if (info.uid !== effectiveUser || untrustedWritable) {
+          throw unsafeDirectory(current, "The destination parent must be owned by the operator and not shared-writable.");
+        }
+      } else if (!((info.uid === effectiveUser && !untrustedWritable)
+          || (info.uid === 0n && (!untrustedWritable || sticky)))) {
+        throw unsafeDirectory(current, "The destination parent chain contains an untrusted directory.");
+      }
+    }
+    entries.push(Object.freeze({ path: current, identity: info }));
+    if (current === root) break;
+    current = dirname(current);
+    index += 1;
+  }
+  return Object.freeze(entries);
+}
+
+async function confirmParentChain(entries) {
+  for (const entry of entries) {
+    const current = await lstat(entry.path, { bigint: true });
+    if (!sameDirectoryIdentity(current, entry.identity)) {
+      throw new CliError("FILE_IDENTITY_UNCONFIRMED", "The destination parent chain changed during file creation.");
+    }
+  }
+}
+
+async function confirmCreated(created) {
+  await confirmParentChain(created.parentChain);
+  const current = await lstat(created.path, { bigint: true });
+  if (!sameFileIdentity(current, created.identity)) {
+    throw new CliError("FILE_IDENTITY_UNCONFIRMED", "The created file identity could not be confirmed.");
+  }
+  return true;
+}
+
+async function syncParentDirectory(path) {
+  if (process.platform === "win32") {
+    return;
+  }
+  const directory = await open(dirname(path), fsConstants.O_RDONLY);
+  try {
+    await directory.sync();
+  } finally {
+    await directory.close();
+  }
+}
+
+async function removeMatchingCreatedFile(path, identity, parentChain) {
+  await confirmParentChain(parentChain);
+  let current;
+  try {
+    current = await lstat(path, { bigint: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      await syncParentDirectory(path);
+      return;
+    }
+    throw error;
+  }
+  if (!sameFileIdentity(current, identity)) {
+    throw new CliError(
+      "FILE_CLEANUP_UNCONFIRMED",
+      "File cleanup could not be confirmed; no replacement was removed.",
+    );
+  }
+
+  const quarantine = resolve(
+    dirname(path),
+    `.${parse(path).base}.remove-${randomUUID()}`,
   );
   try {
-    await handle.writeFile(content);
-    await handle.sync();
-  } finally {
-    await handle.close();
+    await rename(path, quarantine);
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      await syncParentDirectory(path);
+      return;
+    }
+    throw error;
   }
-  await chmod(path, mode);
+  const quarantined = await lstat(quarantine, { bigint: true });
+  if (!sameFileIdentity(quarantined, identity)) {
+    try {
+      await link(quarantine, path);
+      await rm(quarantine);
+      await syncParentDirectory(path);
+    } catch (restoreError) {
+      throw new CliError(
+        "FILE_CLEANUP_UNCONFIRMED",
+        "File cleanup could not be confirmed; a replacement was preserved.",
+        1,
+        { cause: restoreError },
+      );
+    }
+    throw new CliError(
+      "FILE_CLEANUP_UNCONFIRMED",
+      "File cleanup could not be confirmed; no replacement was removed.",
+    );
+  }
+  await rm(quarantine);
+  await syncParentDirectory(path);
+}
+
+function cleanupUnconfirmed(cause) {
+  return new CliError(
+    "FILE_CLEANUP_UNCONFIRMED",
+    "File creation failed and cleanup could not be confirmed.",
+    1,
+    { cause },
+  );
+}
+
+export async function removeCreatedFile(token) {
+  const created = createdFiles.get(token);
+  if (created === undefined) {
+    throw new TypeError("A valid created-file token is required");
+  }
+  try {
+    await removeMatchingCreatedFile(created.path, created.identity, created.parentChain);
+  } catch (error) {
+    if (error instanceof CliError) {
+      throw error;
+    }
+    throw cleanupUnconfirmed(error);
+  }
+  createdFiles.delete(token);
+}
+
+export async function confirmCreatedFile(token) {
+  const created = createdFiles.get(token);
+  if (created === undefined) {
+    throw new TypeError("A valid created-file token is required");
+  }
+  return confirmCreated(created);
+}
+
+async function writeExclusive(path, content, mode) {
+  const normalized = resolve(path);
+  const parentChain = await secureParentChain(normalized);
+  const handle = await open(
+    normalized,
+    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
+    mode,
+  );
+  let identity;
+  try {
+    identity = await handle.stat({ bigint: true });
+    if (!identity.isFile() || identity.isSymbolicLink() || identity.nlink !== 1n) {
+      throw new CliError("FILE_IDENTITY_UNCONFIRMED", "The created file identity could not be confirmed.");
+    }
+    await confirmParentChain(parentChain);
+    const created = await lstat(normalized, { bigint: true });
+    if (!sameFileIdentity(created, identity)) {
+      throw new CliError("FILE_IDENTITY_UNCONFIRMED", "The created file identity could not be confirmed.");
+    }
+    await handle.writeFile(content);
+    await handle.chmod(mode);
+    await handle.sync();
+    await handle.close();
+    await syncParentDirectory(normalized);
+    await confirmCreated({ path: normalized, identity, parentChain });
+  } catch (error) {
+    await handle.close().catch(() => {});
+    if (identity === undefined) {
+      throw cleanupUnconfirmed(error);
+    }
+    try {
+      await removeMatchingCreatedFile(normalized, identity, parentChain);
+    } catch (cleanupError) {
+      throw cleanupUnconfirmed(new AggregateError([error, cleanupError]));
+    }
+    throw error;
+  }
+  const token = Object.freeze({});
+  createdFiles.set(token, { path: normalized, identity, parentChain });
+  return token;
 }
 
 export async function writePrivateFile(path, content) {
-  await writeExclusive(path, content, PRIVATE_FILE_MODE);
+  return writeExclusive(path, content, PRIVATE_FILE_MODE);
 }
 
 export async function writePublicFile(path, content) {
-  await writeExclusive(path, content, PUBLIC_FILE_MODE);
+  return writeExclusive(path, content, PUBLIC_FILE_MODE);
 }
 
 export async function writePrivateJson(path, value) {
-  await writePrivateFile(path, `${JSON.stringify(value, null, 2)}\n`);
+  return writePrivateFile(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 export async function writePublicJson(path, value) {
-  await writePublicFile(path, `${JSON.stringify(value, null, 2)}\n`);
+  return writePublicFile(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 async function inspectExistingRoot(root, force) {

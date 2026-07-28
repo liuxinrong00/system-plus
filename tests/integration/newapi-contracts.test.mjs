@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileTargetPolicy } from '../../src/newapi/address-policy.mjs';
 import { createNewApiAdapter } from '../../src/newapi/adapter.mjs';
 import { createNewApiHttpClient } from '../../src/newapi/client.mjs';
 import { compileCapabilityProfile } from '../../src/newapi/profile.mjs';
+import { createTargetRegistry } from '../../src/newapi/runtime.mjs';
 import { startMockNewApi, testCapabilityProfile } from '../helpers/newapi.mjs';
 
 const ADMIN_TOKEN='newapi-contract-admin-canary';
@@ -127,4 +129,28 @@ test('transport failure matrix preserves safe code send-state and outcome',async
       return true;
     });
   }
+});
+
+test('target registry key canonically binds the normalized destination without exposing it',async(t)=>{
+  const root=await mkdtemp(join(tmpdir(),'system-plus-target-key-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  await writeFile(join(root,'admin.token'),ADMIN_TOKEN,{mode:0o600});
+  const targetPath=join(root,'targets.json');
+  const keyFor=async(baseUrl)=>{
+    await writeFile(targetPath,JSON.stringify({version:1,targets:[{
+      id:'stable-target-id',alias:'Stable target',adminTokenFile:'admin.token',adminUserId:'42',
+      addressPolicy:{baseUrl,testMode:true,allowHttpInTest:true,allowNonPublicInTest:false,allowedAddresses:['127.0.0.1'],allowedCidrs:[]},
+      profile:testCapabilityProfile(),
+    }]}));
+    const registry=await createTargetRegistry({targetConfigPath:targetPath,production:false,host:'127.0.0.1'});
+    try{return registry.get('stable-target-id').targetKey;}
+    finally{registry.close();}
+  };
+  const canonical=await keyFor('http://127.0.0.1:41001');
+  const equivalent=await keyFor('HTTP://127.0.0.1:41001/');
+  const swapped=await keyFor('http://127.0.0.1:41002');
+  assert.match(canonical,/^[0-9a-f]{64}$/);
+  assert.notEqual(canonical,'stable-target-id');
+  assert.equal(equivalent,canonical);
+  assert.notEqual(swapped,canonical);
 });

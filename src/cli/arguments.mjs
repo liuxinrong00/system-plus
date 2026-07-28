@@ -56,6 +56,8 @@ const COMMANDS = new Map([
     options: {
       config: { required: true },
       to: { required: true },
+      "actor-id": { required: true },
+      "retention-class": { required: true },
     },
   }],
   ["backup verify", {
@@ -96,6 +98,36 @@ const COMMANDS = new Map([
       to: {},
     },
   }],
+  ["maintenance status", {
+    id: "maintenance-status",
+    words: ["maintenance", "status"],
+    options: { config: { required: true } },
+  }],
+  ["maintenance inventory", {
+    id: "maintenance-inventory",
+    words: ["maintenance", "inventory"],
+    options: { config: { required: true } },
+  }],
+  ["maintenance freeze", {
+    id: "maintenance-freeze",
+    words: ["maintenance", "freeze"],
+    options: {
+      config: { required: true },
+      "actor-id": { required: true },
+      reason: { required: true },
+    },
+  }],
+  ["maintenance activate", {
+    id: "maintenance-activate",
+    words: ["maintenance", "activate"],
+    options: {
+      config: { required: true },
+      "actor-id": { required: true },
+      "expected-epoch": { required: true },
+      "target-fingerprint": { required: true },
+      reason: { required: true },
+    },
+  }],
   ["doctor", {
     id: "doctor",
     words: ["doctor"],
@@ -106,7 +138,7 @@ const COMMANDS = new Map([
   }],
 ]);
 
-const PREFIXES = new Set(["config", "user", "backup", "audit"]);
+const PREFIXES = new Set(["config", "user", "backup", "audit", "maintenance"]);
 
 export const CLI_USAGE = `System Plus operator CLI
 
@@ -117,13 +149,19 @@ Usage:
   system-plus user add --config <file> --username <name> [--display-name <name>] --roles <csv> --enrollment-file <new-file>
   system-plus user disable --config <file> --user-id <id>
   system-plus user roles --config <file> --user-id <id> --roles <csv>
-  system-plus backup create --config <file> --to <new-backup-path>
+  system-plus backup create --config <file> --to <new-backup-path> --actor-id <id> --retention-class <operational|quarterly|legal-hold>
   system-plus backup verify --config <file> --backup <backup-path>
   system-plus restore --config <file> --backup <backup-path> --to <new-database-path>
   system-plus audit verify --config <file>
   system-plus audit export --config <file> --to <new-export-file>
   system-plus audit checkpoint --config <file> [--to <new-checkpoint-file>]
+  system-plus maintenance status --config <file>
+  system-plus maintenance inventory --config <file>
+  system-plus maintenance freeze --config <file> --actor-id <id> --reason <bounded-reason-code>
+  system-plus maintenance activate --config <file> --actor-id <id> --expected-epoch <epoch> --target-fingerprint <sha256> --reason <bounded-reason-code>
   system-plus doctor --config <file> [--require-loopback]
+
+Audit checkpoints are always stored in the configured database; --to additionally creates a new signed artifact.
 
 Secret values are never accepted as command-line arguments.`;
 

@@ -5,16 +5,46 @@ import { createNewApiAdapter } from './adapter.mjs';
 import { createNewApiHttpClient } from './client.mjs';
 import { compileCapabilityProfile } from './profile.mjs';
 import { isLoopbackHost } from '../config/runtime.mjs';
-import { SafeError } from '../shared/core.mjs';
+import { SafeError, sha256 } from '../shared/core.mjs';
 import { readSecretFile } from '../config/secret-file.mjs';
 
 const ROOT_KEYS = new Set(['version','targets']);
 const TARGET_KEYS = new Set(['id','alias','adminTokenFile','adminUserId','addressPolicy','profile','clientLimits']);
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const TARGET_ROUTING_IDENTITY_DOMAIN = 'system-plus/target-routing-identity/v1';
+
+function targetRoutingKey({ id, adminUserId, addressInput, policy }) {
+  const normalizedAddresses = [...new Set((addressInput.allowedAddresses ?? []).map((value) => value.toLowerCase()))].sort();
+  const normalizedCidrs = [...new Set((addressInput.allowedCidrs ?? []).map((value) => value.toLowerCase()))].sort();
+  return sha256({
+    domain: TARGET_ROUTING_IDENTITY_DOMAIN,
+    targetId: id,
+    adminUserId: adminUserId ?? null,
+    destination: {
+      origin: policy.origin,
+      protocol: policy.protocol,
+      hostname: policy.hostname,
+      port: policy.port,
+      hostHeader: policy.hostHeader,
+      tlsServerName: policy.tlsServerName ?? null,
+    },
+    routingPolicy: {
+      testMode: policy.testMode,
+      allowHttpInTest: addressInput.allowHttpInTest === true,
+      allowNonPublicInTest: policy.allowNonPublicInTest,
+      allowedAddresses: normalizedAddresses,
+      allowedCidrs: normalizedCidrs,
+    },
+  });
+}
 
 function exactRecord(value, keys, name) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SafeError('TARGET_CONFIG_INVALID', `${name} is invalid.`, 503);
-  for (const key of Object.keys(value)) if (!keys.has(key)) throw new SafeError('TARGET_CONFIG_INVALID', `${name} contains an unsupported field.`, 503);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)
+      || (Object.getPrototypeOf(value)!==Object.prototype&&Object.getPrototypeOf(value)!==null)) throw new SafeError('TARGET_CONFIG_INVALID', `${name} is invalid.`, 503);
+  const descriptors=Object.getOwnPropertyDescriptors(value);
+  for (const key of Reflect.ownKeys(descriptors)) {
+    if(typeof key!=='string'||!keys.has(key)||!Object.hasOwn(descriptors[key],'value'))throw new SafeError('TARGET_CONFIG_INVALID', `${name} contains an unsupported field.`, 503);
+  }
   return value;
 }
 
@@ -44,10 +74,24 @@ export class TargetRegistry {
   }
 }
 
-export async function createTargetRegistry(config) {
+export async function createTargetRegistry(config, options = {}) {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)
+      || Object.keys(options).some((key) => key !== 'mutationGuard' && key !== 'requestTimeoutCapMs')
+      || (options.mutationGuard !== undefined && typeof options.mutationGuard !== 'function')
+      || (options.requestTimeoutCapMs !== undefined
+        && (!Number.isSafeInteger(options.requestTimeoutCapMs)
+          || options.requestTimeoutCapMs < 50
+          || options.requestTimeoutCapMs > 300_000))) {
+    throw new TypeError('Target registry options are invalid');
+  }
   if (config.targetConfigPath === undefined || config.targetConfigPath === null) return new TargetRegistry([],[]);
   const configPath=resolve(config.targetConfigPath);
-  const root=exactRecord(JSON.parse(await readFile(configPath,'utf8')),ROOT_KEYS,'Target configuration');
+  let root;
+  try { root=exactRecord(JSON.parse(await readFile(configPath,'utf8')),ROOT_KEYS,'Target configuration'); }
+  catch(cause){
+    if(cause instanceof SafeError)throw cause;
+    const error=new SafeError('TARGET_CONFIG_INVALID','Target configuration could not be loaded.',503);error.cause=cause;throw error;
+  }
   if (root.version!==1 || !Array.isArray(root.targets) || root.targets.length>1000) throw new SafeError('TARGET_CONFIG_INVALID','Target configuration is invalid.',503);
   const ids=new Set(),aliases=new Set(),entries=[],secrets=[];
   try {
@@ -71,10 +115,16 @@ export async function createTargetRegistry(config) {
       secrets.push(adminToken);
       const policy=compileTargetPolicy(addressInput);
       const profile=compileCapabilityProfile(input.profile);
-      const client=createNewApiHttpClient({policy,adminToken,adminUserId:input.adminUserId,limits:input.clientLimits});
-      const adapter=createNewApiAdapter({client,profile});
+      const clientLimits = options.requestTimeoutCapMs === undefined
+        ? input.clientLimits
+        : {
+          ...(input.clientLimits ?? {}),
+          timeoutMs: Math.min(input.clientLimits?.timeoutMs ?? options.requestTimeoutCapMs, options.requestTimeoutCapMs),
+        };
+      const client=createNewApiHttpClient({policy,adminToken,adminUserId:input.adminUserId,limits:clientLimits});
+      const adapter=createNewApiAdapter({client,profile,mutationGuard:options.mutationGuard});
       const snapshot=adapter.getCapabilitySnapshot();
-      entries.push({id,alias,targetKey:id,adapter,capabilityHash:snapshot.capabilityHash,writesLockedReason:snapshot.writesLockedReason});
+      entries.push({id,alias,targetKey:targetRoutingKey({id,adminUserId:input.adminUserId,addressInput,policy}),adapter,capabilityHash:snapshot.capabilityHash,writesLockedReason:snapshot.writesLockedReason});
     }
     return new TargetRegistry(entries,secrets);
   } catch(error) {

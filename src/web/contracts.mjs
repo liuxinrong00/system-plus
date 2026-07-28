@@ -3,6 +3,11 @@ import { isOpaqueUuid, safeApiPath } from './state.mjs';
 const MAX_TEXT = 500;
 const MAX_LONG_TEXT = 2_000;
 const MAX_ITEMS = 500;
+const SESSION_DEADLINE_VALUE = /^(0|[1-9]\d{0,15})$/;
+export const SESSION_DEADLINE_HEADERS = Object.freeze({
+  expiresAt:'X-System-Plus-Session-Expires-At',
+  absoluteExpiresAt:'X-System-Plus-Session-Absolute-Expires-At',
+});
 const ACTION_KINDS = new Set([
   'PLAN',
   'PLAN_PROVISION',
@@ -71,6 +76,71 @@ function opaqueId(value, context) {
 /** @param {unknown} value @returns {number | null} */
 function epoch(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** @param {unknown} value @param {string} context @returns {number} */
+function requiredEpoch(value, context) {
+  const parsed = epoch(value);
+  if (parsed === null) throw new ContractError(`${context} is invalid.`);
+  return parsed;
+}
+/** @param {unknown} value @param {string} context */
+function sessionDeadlines(value, context) {
+  const source = record(value, context);
+  const expiresAt = requiredEpoch(source.expiresAt, `${context}.expiresAt`);
+  const absoluteExpiresAt = requiredEpoch(source.absoluteExpiresAt, `${context}.absoluteExpiresAt`);
+  if (expiresAt > absoluteExpiresAt) throw new ContractError('Session expiry exceeds its absolute deadline.');
+  return Object.freeze({ expiresAt, absoluteExpiresAt });
+}
+
+/** @param {unknown} value */
+export function encodeSessionDeadlineHeaders(value) {
+  const deadlines = sessionDeadlines(value, 'session deadlines');
+  return Object.freeze({
+    [SESSION_DEADLINE_HEADERS.expiresAt]:String(deadlines.expiresAt),
+    [SESSION_DEADLINE_HEADERS.absoluteExpiresAt]:String(deadlines.absoluteExpiresAt),
+  });
+}
+
+/** @param {{get(name: string): string | null}} headers */
+export function decodeSessionDeadlineHeaders(headers) {
+  if (headers === null || typeof headers !== 'object' || typeof headers.get !== 'function') {
+    throw new ContractError('Session deadline headers are unavailable.');
+  }
+  let expiresAtValue;
+  let absoluteExpiresAtValue;
+  try {
+    expiresAtValue = headers.get(SESSION_DEADLINE_HEADERS.expiresAt);
+    absoluteExpiresAtValue = headers.get(SESSION_DEADLINE_HEADERS.absoluteExpiresAt);
+  } catch {
+    throw new ContractError('Session deadline headers are unreadable.');
+  }
+  if (expiresAtValue === null && absoluteExpiresAtValue === null) return null;
+  if (typeof expiresAtValue !== 'string' || typeof absoluteExpiresAtValue !== 'string'
+      || !SESSION_DEADLINE_VALUE.test(expiresAtValue)
+      || !SESSION_DEADLINE_VALUE.test(absoluteExpiresAtValue)) {
+    throw new ContractError('Session deadline headers are invalid.');
+  }
+  return sessionDeadlines({
+    expiresAt:Number(expiresAtValue),
+    absoluteExpiresAt:Number(absoluteExpiresAtValue),
+  }, 'session deadline headers');
+}
+
+/**
+ * Apply only monotonic deadlines for the current immutable session lifetime.
+ * User identity remains the existing in-memory projection and no CSRF field is copied.
+ * @param {unknown} current
+ * @param {unknown} next
+ */
+export function mergeRenderableSessionDeadlines(current, next) {
+  const session = record(current, 'renderable session');
+  const user = record(session.user, 'renderable session.user');
+  const existing = sessionDeadlines(session, 'renderable session');
+  const candidate = sessionDeadlines(next, 'session deadline update');
+  const selected = candidate.absoluteExpiresAt === existing.absoluteExpiresAt
+    && candidate.expiresAt >= existing.expiresAt ? candidate : existing;
+  return Object.freeze({ user, ...selected });
 }
 
 /** @param {unknown} value @returns {number | null} */
@@ -467,6 +537,7 @@ export function parseProblemDocument(value, statusCode) {
 export function decodeSession(data) {
   const source = record(data, 'session response');
   const user = record(source.user, 'session.user');
+  const { expiresAt, absoluteExpiresAt } = sessionDeadlines(source, 'session');
   return {
     csrfToken: requiredText(source.csrfToken, 'session.csrfToken'),
     user: {
@@ -475,7 +546,8 @@ export function decodeSession(data) {
       displayName: requiredText(user.displayName, 'session.user.displayName'),
       roles: textList(user.roles, 20).map(status),
     },
-    expiresAt: epoch(source.expiresAt),
+    expiresAt,
+    absoluteExpiresAt,
   };
 }
 

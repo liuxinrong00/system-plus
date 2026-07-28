@@ -80,3 +80,66 @@ try {
 }
 finishSuccess(result); // Local transaction errors stay local and visible.
 ```
+
+## Scenario: Exclusive Writer Cutover and Recovery Evidence
+
+### 1. Scope / Trigger
+
+Apply this contract when operational mode, writer epoch, target routing, backup/export evidence, restore verification, or a cross-runtime cutover changes. Freeze means every database mutation is quiescent, including sessions, login limiting, administration, approvals, jobs, and reconciliation.
+
+### 2. Signatures
+
+- `Store.freezeWriter({ actorId, reasonCode, now? }): OperationalState`
+- `Store.recordTargetObservation({ instanceId, targetKey, capabilityHash, observedAt }): boolean`
+- `Store.activateWriter({ actorId, reasonCode, expectedEpoch, expectedTargetFingerprint, now? }): OperationalState`
+- `Store.leaseNextJob({ workerId, writerEpoch, now?, leaseMs? }): Job | null`
+- `createExportManifest(input): BackupManifest`
+- `verifyExportManifest(config, envelope): Promise<BackupManifest>`
+
+### 3. Contracts
+
+The persisted operational state is monotonic: `ACTIVE → FREEZING → FROZEN → ACTIVE` with a strictly increasing writer epoch on activation. Job leasing atomically requires persisted `ACTIVE` and the exact current epoch. Freeze cannot complete while mutation or reconciliation leases exist. Old-epoch `READY` work fails safe; ambiguous work may create only observation-only reconciliation stamped with the newly active epoch.
+
+`targetKey` is a canonical non-reversible digest of the actual normalized routing destination, including `addressPolicy.baseUrl`; activation observations and operation preconditions bind both `targetKey` and `capabilityHash`. Same-ID destination replacement therefore invalidates approval and cutover evidence.
+
+Backup and export manifests have different signing purposes. Signed evidence binds release SHA, migration range/current version/checksums, writer epoch/mode, target fingerprint, audit tip, exact storage inventory, and destination-specific evidence. `storage.auditEvents` equals `audit.tip.sequence`. D1 bookmarks are opaque unchanged UTF-8 strings of 1–4096 bytes with control characters rejected. Restore imports only into a replacement destination and runs with read-only, mode-specific bindings; it never overwrites live storage or loads NewAPI administrator credentials.
+
+### 4. Validation & Error Matrix
+
+- Freeze with a live mutation/reconciliation lease or changing evidence → remain `FREEZING`/fail closed; do not claim quiescence.
+- Lease while not `ACTIVE`, with stale/null epoch, or after freeze wins → no lease.
+- Same target ID with changed routing digest/capability → reject observation, activation, plan, or dispatch as stale.
+- Old-epoch `READY` → fail safe without upstream replay; old ambiguous outcome → observation-only reconciliation at current epoch.
+- Restore-verify with Queue, limiter, archive-write, schema-migration, Admin credential, or other mutation capability → reject assembly/command.
+- Audit count/tip mismatch, wrong signing purpose, inconsistent release/migration/epoch/fingerprint, overlong/control bookmark, or invalid signature → `BACKUP_MANIFEST_INVALID`/verification failure.
+
+### 5. Good/Base/Bad Cases
+
+- Good: freeze drains all leased work, records canonical target/storage evidence, verifies a signed replacement restore, re-observes the same destination, then activates one higher epoch.
+- Base: a frozen backup can be verified offline using public verification material without target Admin secrets.
+- Bad: treating target ID as destination identity, leasing reconciliation outside the epoch transaction, replaying ambiguous mutation, or providing write bindings to restore verification.
+
+### 6. Tests Required
+
+- Exercise both freeze/lease race orders for mutation and reconciliation jobs; assert no state or audit drift after freeze.
+- Activate after same-ID base-URL swap and mutate after approval; assert target/precondition rejection before upstream I/O.
+- Restart with old-epoch `READY`, `OUTCOME_UNKNOWN`, and legacy/null reconciliation rows; assert fail-safe or current-epoch observation only.
+- Gate administration, sessions, limiter, submit/approve, migrate, and target operations atomically during `FREEZING`, `FROZEN`, and `restore-verify`.
+- Sign and verify backup/export purpose separation, audit count equality, opaque bookmark round-trip/bounds, release/migration/epoch/fingerprint tamper, and replacement-only restore.
+
+### 7. Wrong vs Correct
+
+#### Wrong
+
+```js
+if (store.operationalState().mode === 'ACTIVE') {
+  store.leaseNextJob({ workerId, now, leaseMs }); // freeze can win between check and lease.
+}
+```
+
+#### Correct
+
+```js
+store.leaseNextJob({ workerId, writerEpoch, now, leaseMs });
+// Store checks ACTIVE + exact epoch and creates the lease in one transaction.
+```

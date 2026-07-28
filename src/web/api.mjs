@@ -1,13 +1,15 @@
-import { ContractError, parseProblemDocument, parseSuccessEnvelope } from './contracts.mjs';
+import { ContractError, decodeSessionDeadlineHeaders, parseProblemDocument, parseSuccessEnvelope } from './contracts.mjs';
 import { classifyHttpProblem, safeApiPath } from './state.mjs';
 
 const MAX_RESPONSE_CHARACTERS = 1_048_576;
 const MAX_CREDENTIAL_BYTES = 32_768;
 const SAFE_HEADER_VALUE = /^[\u0020-\u007e]{1,512}$/;
+const MAX_RETRY_AFTER_MS = 60 * 60_000;
+const INVALID_CREDENTIALS_MESSAGE = '登录失败。请检查您的凭据和身份验证器代码。';
 
 export class ApiProblem extends Error {
   /**
-   * @param {{status: number, code?: string, title?: string, message?: string, requestId?: string, retryAfterMs?: number | null, fieldErrors?: Array<{field: string, message: string}>, cause?: unknown}} detail
+   * @param {{status: number, code?: string, title?: string, message?: string, requestId?: string, retryAfterMs?: number | null, sessionDeadlines?: {expiresAt: number, absoluteExpiresAt: number} | null, fieldErrors?: Array<{field: string, message: string}>, cause?: unknown}} detail
    */
   constructor(detail) {
     const presentation = classifyHttpProblem(detail.status, detail.code);
@@ -19,6 +21,7 @@ export class ApiProblem extends Error {
     this.safeMessage = detail.message || presentation.message;
     this.requestId = detail.requestId || '';
     this.retryAfterMs = detail.retryAfterMs ?? null;
+    this.sessionDeadlines = detail.sessionDeadlines ?? null;
     this.fieldErrors = detail.fieldErrors ?? [];
     this.presentation = presentation;
   }
@@ -58,6 +61,37 @@ function safeHeader(value, name) {
   }
   return value;
 }
+/** @param {unknown} detailValue @param {string | null} headerValue */
+function boundedRetryAfterMs(detailValue, headerValue) {
+  if (typeof headerValue === 'string' && /^[1-9]\d{0,9}$/.test(headerValue)) {
+    const seconds = Number(headerValue);
+    if (Number.isSafeInteger(seconds)) return Math.min(seconds * 1_000, MAX_RETRY_AFTER_MS);
+  }
+  if (Number.isSafeInteger(detailValue) && detailValue > 0) {
+    return Math.min(detailValue, MAX_RETRY_AFTER_MS);
+  }
+  return null;
+}
+
+/**
+ * Map login failures to bounded copy. Raw problem detail never reaches the UI.
+ * @param {unknown} error
+ */
+export function loginProblemPresentation(error) {
+  const problem = asApiProblem(error);
+  const presentation = classifyHttpProblem(problem.status, problem.code);
+  if (problem.status === 401 && problem.code === 'INVALID_CREDENTIALS') {
+    return Object.freeze({ ...presentation, message:INVALID_CREDENTIALS_MESSAGE, retryAfterMs:null });
+  }
+  const retryAfterMs = problem.status === 429 && problem.code === 'RATE_LIMITED'
+    && Number.isSafeInteger(problem.retryAfterMs) && problem.retryAfterMs > 0
+    ? Math.min(problem.retryAfterMs, MAX_RETRY_AFTER_MS)
+    : null;
+  const message = retryAfterMs === null
+    ? presentation.message
+    : `${presentation.message} 请在 ${Math.ceil(retryAfterMs / 1_000)} 秒后重试。`;
+  return Object.freeze({ ...presentation, message, retryAfterMs });
+}
 
 /** @param {Response} response */
 async function readResponseValue(response) {
@@ -90,11 +124,17 @@ async function decodeResponse(response) {
 
   if (!response.ok) {
     const detail = parseProblemDocument(value, response.status);
-    const retryAfterHeader = response.headers.get('retry-after');
-    const retrySeconds = retryAfterHeader && /^\d+$/.test(retryAfterHeader) ? Number(retryAfterHeader) : null;
+    let sessionDeadlines = null;
+    try {
+      sessionDeadlines = decodeSessionDeadlineHeaders(response.headers);
+    } catch {
+      // Preserve the authoritative problem (especially 401) and ignore only
+      // malformed optional deadline metadata.
+    }
     throw new ApiProblem({
       ...detail,
-      retryAfterMs: detail.retryAfterMs ?? (retrySeconds === null ? null : retrySeconds * 1_000),
+      retryAfterMs:boundedRetryAfterMs(detail.retryAfterMs, response.headers.get('retry-after')),
+      sessionDeadlines,
     });
   }
 
@@ -102,8 +142,9 @@ async function decodeResponse(response) {
     const envelope = parseSuccessEnvelope(value);
     return {
       ...envelope,
-      status: response.status,
-      etag: response.headers.get('etag') ?? '',
+      status:response.status,
+      etag:response.headers.get('etag') ?? '',
+      sessionDeadlines:decodeSessionDeadlineHeaders(response.headers),
     };
   } catch (error) {
     throw asApiProblem(error);
@@ -185,6 +226,12 @@ export function createApiClient(options = {}) {
     }
   }
 
+  async function logout() {
+    const response = await requestJson('/api/v1/auth/logout', { method: 'POST' });
+    clearCsrfToken();
+    return response;
+  }
+
   /**
    * Start a raw-byte credential request synchronously and return its response
    * promise. Callers can clear the input/string/byte view immediately after
@@ -231,5 +278,5 @@ export function createApiClient(options = {}) {
     }
   }
 
-  return Object.freeze({ requestJson, requestRawCredential, setCsrfToken, clearCsrfToken });
+  return Object.freeze({ requestJson, requestRawCredential, logout, setCsrfToken, clearCsrfToken });
 }

@@ -14,6 +14,7 @@ export const JOB_KINDS = freeze({
   ALERT_EVALUATION: "ALERT_EVALUATION",
   AUDIT_CHECKPOINT: "AUDIT_CHECKPOINT",
   ROTATION_OLD_DISABLE: "ROTATION_OLD_DISABLE",
+  ROTATION_DISABLE_RECONCILIATION: "ROTATION_DISABLE_RECONCILIATION",
   OPERATION_EXECUTION: "OPERATION_EXECUTION",
   RECONCILIATION: "RECONCILIATION",
 });
@@ -30,6 +31,8 @@ export const FAILURE_CLASSES = freeze({
   OUTCOME_UNKNOWN: "OUTCOME_UNKNOWN",
   CAPABILITY_DISABLED: "CAPABILITY_DISABLED",
   INTERNAL: "INTERNAL",
+  NO_EXTERNAL_EFFECT: "NO_EXTERNAL_EFFECT",
+  STALE_WRITER_EPOCH: "STALE_WRITER_EPOCH",
 });
 
 export const JOB_OUTCOMES = freeze({
@@ -44,9 +47,22 @@ export const PROBE_CAPABILITIES = freeze({
   SINGLE_CHANNEL_BALANCE: "SINGLE_CHANNEL_BALANCE",
 });
 
+export const EXECUTION_FAULT_POINTS = freeze({
+  BEFORE_DURABLE_DISPATCH: "BEFORE_DURABLE_DISPATCH",
+  AFTER_DURABLE_DISPATCH: "AFTER_DURABLE_DISPATCH",
+  AFTER_UPSTREAM_COMMIT: "AFTER_UPSTREAM_COMMIT",
+  AFTER_LOCAL_COMMIT: "AFTER_LOCAL_COMMIT",
+});
+
 export const MUTATION_JOB_KINDS = freeze(new Set([
   JOB_KINDS.OPERATION_EXECUTION,
   JOB_KINDS.ROTATION_OLD_DISABLE,
+]));
+
+export const QUIESCENCE_JOB_KINDS = freeze(new Set([
+  ...MUTATION_JOB_KINDS,
+  JOB_KINDS.RECONCILIATION,
+  JOB_KINDS.ROTATION_DISABLE_RECONCILIATION,
 ]));
 
 export const READ_ONLY_JOB_KINDS = freeze(new Set(
@@ -63,17 +79,20 @@ const INTENT_KEYS = new Set([
   "runAt",
   "dedupeKey",
   "maxAttempts",
+  "writerEpoch",
 ]);
 
 const MEMBER_SCOPED = new Set([
   JOB_KINDS.MEMBER_HEALTH_PROBE,
   JOB_KINDS.MEMBER_BALANCE_PROBE,
   JOB_KINDS.ROTATION_OLD_DISABLE,
+  JOB_KINDS.ROTATION_DISABLE_RECONCILIATION,
   JOB_KINDS.OPERATION_EXECUTION,
 ]);
 
 const OPERATION_SCOPED = new Set([
   JOB_KINDS.ROTATION_OLD_DISABLE,
+  JOB_KINDS.ROTATION_DISABLE_RECONCILIATION,
   JOB_KINDS.OPERATION_EXECUTION,
   JOB_KINDS.RECONCILIATION,
 ]);
@@ -109,6 +128,13 @@ export function createJobIntent(input) {
   if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 100) {
     throw new TypeError("maxAttempts must be between 1 and 100");
   }
+  const fenced=QUIESCENCE_JOB_KINDS.has(input.kind);
+  if(fenced&&(!Number.isSafeInteger(input.writerEpoch)||input.writerEpoch<1)) {
+    throw new TypeError("fenced job intent requires a positive writerEpoch");
+  }
+  if(!fenced&&input.writerEpoch!==undefined) {
+    throw new TypeError("unfenced job intent cannot contain writerEpoch");
+  }
   if (input.instanceId !== undefined) assertIdentifier(input.instanceId, "instanceId");
   if (input.memberId !== undefined) assertIdentifier(input.memberId, "memberId");
   if (input.operationId !== undefined) assertIdentifier(input.operationId, "operationId");
@@ -129,6 +155,7 @@ export function createJobIntent(input) {
     runAt: input.runAt,
     dedupeKey: input.dedupeKey,
     maxAttempts,
+    ...(fenced ? { writerEpoch: input.writerEpoch } : {}),
   });
 }
 

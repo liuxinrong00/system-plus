@@ -1,19 +1,96 @@
-import { createApiClient } from './api.mjs';
-import { decodeSession } from './contracts.mjs';
-import { classifyHttpProblem } from './state.mjs';
-const app = document.querySelector('#app');
-const client = createApiClient();
+import { createApiClient, loginProblemPresentation } from './api.mjs';
+import { decodeSession, mergeRenderableSessionDeadlines } from './contracts.mjs';
+import { classifyHttpProblem, formatUtc } from './state.mjs';
+const app = globalThis.document?.querySelector?.('#app') ?? null;
+const client = app === null ? null : createApiClient();
 let session = null;
 const routes = ['/overview','/instances','/pools','/members','/health','/drift','/alerts','/operations','/jobs','/audit'];
 const NAVIGATION_LABELS = Object.freeze({ '/overview': '概览', '/instances': '实例', '/pools': '资源池', '/members': '成员', '/health': '健康状态', '/drift': '偏差', '/alerts': '告警', '/operations': '操作', '/jobs': '任务', '/audit': '审计' });
 const PAGE_TITLES = Object.freeze({ '/overview': '概览', '/instances': '实例', '/pools': '资源池', '/members': '成员', '/health': '健康状态', '/drift': '偏差', '/alerts': '告警', '/operations': '操作', '/jobs': '任务', '/audit': '审计' });
 const SECTION_TITLES = Object.freeze({ Pools: '资源池', Members: '成员', Operations: '操作', Alerts: '告警' });
 const COLUMN_LABELS = Object.freeze({ name: '名称', targetGroup: '目标组', status: '状态', instanceAlias: '实例', poolName: '资源池', provider: '提供方', lifecycle: '生命周期', desiredEnabled: '期望启用状态', type: '类型', state: '状态', requester: '请求人', planHash: '计划哈希', severity: '严重级别', summaryCode: '摘要' });
-function el(tag,text,attrs={}) { const node=document.createElement(tag); if(text!==undefined) node.textContent=text; for(const [k,v] of Object.entries(attrs)) node.setAttribute(k,v); return node; }
-function api(path,options={}) {
-  return client.requestJson(`/api/v1${path}`,options).then((response)=>response.data);
+/**
+ * Keep login submission disabled for the exact bounded server retry window.
+ * @param {{disabled: boolean, textContent: string}} button
+ * @param {{isConnected: boolean}} form
+ * @param {unknown} retryAfterMs
+ * @param {(callback: () => void, delay: number) => unknown} schedule
+ */
+export function scheduleLoginRetry(button, form, retryAfterMs, schedule = globalThis.setTimeout) {
+  if (!Number.isSafeInteger(retryAfterMs) || retryAfterMs < 1) return false;
+  if (button === null || typeof button !== 'object' || form === null || typeof form !== 'object'
+      || typeof schedule !== 'function') throw new TypeError('Login retry controls are invalid.');
+  button.disabled=true;
+  button.textContent=`${Math.ceil(retryAfterMs/1_000)} 秒后重试`;
+  schedule(()=>{
+    if(!form.isConnected)return;
+    button.textContent='登录';
+    button.disabled=false;
+  },retryAfterMs);
+  return true;
 }
-function layout(content) { app.replaceChildren(); const nav=el('nav', undefined, { 'aria-label': '主导航', class: 'nav' }); nav.append(el('h1','System Plus')); for(const route of routes){const link=el('a',NAVIGATION_LABELS[route],{href:route});if(location.pathname===route)link.setAttribute('aria-current','page');link.addEventListener('click',(event)=>{event.preventDefault();history.pushState({},'',route);render();});nav.append(link);} const main=el('main',undefined,{id:'main',class:'main'});main.append(content);app.append(nav,main); }
+function el(tag,text,attrs={}) { const node=document.createElement(tag); if(text!==undefined) node.textContent=text; for(const [k,v] of Object.entries(attrs)) node.setAttribute(k,v); return node; }
+function applySessionDeadlines(deadlines) {
+  if(session!==null&&deadlines!==null)session=mergeRenderableSessionDeadlines(session,deadlines);
+}
+async function api(path,options={}) {
+  try{
+    const response=await client.requestJson(`/api/v1${path}`,options);
+    applySessionDeadlines(response.sessionDeadlines);
+    return response.data;
+  }catch(error){
+    applySessionDeadlines(error.sessionDeadlines??null);
+    throw error;
+  }
+}
+function acceptSession(value) {
+  const decoded=decodeSession(value);
+  client.setCsrfToken(decoded.csrfToken);
+  session=Object.freeze({ user:decoded.user, expiresAt:decoded.expiresAt, absoluteExpiresAt:decoded.absoluteExpiresAt });
+}
+async function signOut(button,status) {
+  if(button.disabled)return;
+  button.disabled=true;
+  status.textContent='';
+  try{
+    await client.logout();
+    session=null;
+    history.pushState({},'','/login');
+    await login();
+  }catch(error){
+    const presentation=classifyHttpProblem(error.status??0,error.code);
+    status.textContent=presentation.message;
+  }finally{
+    button.disabled=false;
+  }
+}
+function layout(content) {
+  app.replaceChildren();
+  const nav=el('nav', undefined, { 'aria-label': '主导航', class: 'nav' });
+  nav.append(el('h1','System Plus'));
+  for(const route of routes){
+    const link=el('a',NAVIGATION_LABELS[route],{href:route});
+    if(location.pathname===route)link.setAttribute('aria-current','page');
+    link.addEventListener('click',(event)=>{event.preventDefault();history.pushState({},'',route);render();});
+    nav.append(link);
+  }
+  if(session){
+    const summary=el('section',undefined,{class:'session-summary','aria-label':'当前会话'});
+    summary.append(
+      el('strong',session.user.displayName),
+      el('p',`空闲到期：${formatUtc(session.expiresAt)}`),
+      el('p',`绝对到期：${formatUtc(session.absoluteExpiresAt)}`),
+    );
+    const status=el('p','',{class:'error',role:'status','aria-live':'polite'});
+    const button=el('button','退出登录',{type:'button'});
+    button.addEventListener('click',()=>signOut(button,status));
+    summary.append(button,status);
+    nav.append(summary);
+  }
+  const main=el('main',undefined,{id:'main',class:'main'});
+  main.append(content);
+  app.append(nav,main);
+}
 function heading(title,description){const header=el('header');header.append(el('h1',title,{tabindex:'-1'}),el('p',description));return header;}
 function table(rows,columns){const tableNode=el('table'),head=el('thead'),header=el('tr');for(const [key,label] of columns)header.append(el('th', COLUMN_LABELS[key] ?? label, { scope: 'col' }));head.append(header);const body=el('tbody');for(const row of rows){const tr=el('tr');for(const [key] of columns)tr.append(el('td',String(row[key]??'未知')));body.append(tr);}tableNode.append(head,body);return tableNode;}
 async function login() {
@@ -32,22 +109,28 @@ async function login() {
     event.preventDefault();
     if(button.disabled)return;
     error.textContent='';
+    error.removeAttribute('data-state');
+    form.removeAttribute('data-state');
     button.disabled=true;
     form.setAttribute('aria-busy','true');
     const credentials=Object.fromEntries(new FormData(form));
+    let retryScheduled=false;
     try{
       const pending=api('/auth/login',{method:'POST',body:credentials});
       form.reset();
       credentials.password='';
       credentials.totp='';
-      session=decodeSession(await pending);
-      client.setCsrfToken(session.csrfToken);
+      acceptSession(await pending);
       history.pushState({},'','/overview');
       await render();
-    }catch{
-      error.textContent='登录失败。请检查您的凭据和身份验证器代码。';
+    }catch(problem){
+      const presentation=loginProblemPresentation(problem);
+      error.textContent=presentation.message;
+      error.setAttribute('data-state',presentation.key);
+      form.setAttribute('data-state',presentation.key);
+      retryScheduled=scheduleLoginRetry(button,form,presentation.retryAfterMs);
     }finally{
-      button.disabled=false;
+      if(!retryScheduled){button.textContent='登录';button.disabled=false;}
       form.removeAttribute('aria-busy');
     }
   });
@@ -56,8 +139,7 @@ async function login() {
 async function render() {
   if(!session){
     try{
-      session=decodeSession(await api('/auth/session'));
-      client.setCsrfToken(session.csrfToken);
+      acceptSession(await api('/auth/session'));
     }catch{
       await login();
       return;
@@ -74,7 +156,7 @@ async function render() {
       await login();
       return;
     }
-    data={error:error.message,code:error.code,status:error.status};
+    data={error:true,code:error.code,status:error.status};
   }
   const section=el('section');
   section.append(heading(PAGE_TITLES[path] ?? PAGE_TITLES['/overview'],'已标准化、可审计且可安全显示的证据。'));
@@ -106,4 +188,4 @@ async function render() {
   layout(section);
   document.querySelector('h1')?.focus();
 }
-window.addEventListener('popstate',render);render();
+if(app!==null){globalThis.window.addEventListener('popstate',render);render();}

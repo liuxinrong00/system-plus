@@ -33,7 +33,6 @@ export async function readSecretFile(path, inputOptions) {
   const target = resolve(path);
   let handle;
   let owned;
-  let returned = false;
   try {
     const linkInfo = await lstat(target);
     if (!linkInfo.isFile() || linkInfo.isSymbolicLink()) throw invalidSecret(options);
@@ -52,14 +51,13 @@ export async function readSecretFile(path, inputOptions) {
       offset += bytesRead;
     }
     if (offset < options.minBytes || offset > options.maxBytes) throw invalidSecret(options);
-    returned = true;
-    return owned.subarray(0, offset);
+    return Buffer.from(owned.subarray(0, offset));
   } catch (error) {
     if (error instanceof SafeError) throw error;
     throw invalidSecret(options, error);
   } finally {
     await handle?.close().catch(() => {});
-    if (!returned) owned?.fill(0);
+    owned?.fill(0);
   }
 }
 
