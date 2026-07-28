@@ -1,0 +1,19 @@
+# The repository owner is the only identity derivable from this checkout.
+/.github/ @liuxinrong00
+/scripts/build.mjs @liuxinrong00
+/scripts/verify-build.mjs @liuxinrong00
+/scripts/archive.mjs @liuxinrong00
+/scripts/package-release.mjs @liuxinrong00
+/scripts/verify-release.mjs @liuxinrong00
+/scripts/verify-sbom.mjs @liuxinrong00
+/scripts/release-common.mjs @liuxinrong00
+/src/cli/ @liuxinrong00
+/src/newapi/ @liuxinrong00
+/src/db/ @liuxinrong00
+/src/security/ @liuxinrong00
+/src/shared/release-metadata.mjs @liuxinrong00
+/package.json @liuxinrong00
+/package-lock.json @liuxinrong00
+/LICENSE @liuxinrong00
+/SECURITY.md @liuxinrong00
+/RELEASES.md @liuxinrong00

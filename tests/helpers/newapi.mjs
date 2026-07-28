@@ -45,11 +45,19 @@ async function readJson(req) {
 }
 
 export async function startMockNewApi() {
-  const state={channels:new Map(),requests:[],createCalls:0,updateCalls:0,ambiguousNextCreate:false,nextCreateFailure:null,nextId:1};
+  const state={channels:new Map(),requests:[],createCalls:0,updateCalls:0,statusCalls:0,statusControl:null,ambiguousNextCreate:false,nextCreateFailure:null,nextId:1};
   const server=createServer(async(req,res)=>{
     state.requests.push({method:req.method,path:req.url,authorization:req.headers.authorization,newApiUser:req.headers['new-api-user'],host:req.headers.host,serverName:req.socket.servername??null});
     res.setHeader('Content-Type','application/json');
-    if(req.method==='GET'&&req.url==='/api/status'){res.end(JSON.stringify({version:'test-1'}));return;}
+    if(req.method==='GET'&&req.url==='/api/status'){
+      state.statusCalls+=1;
+      const control=state.statusControl;
+      if(control?.delayMs)await new Promise((resolve)=>setTimeout(resolve,control.delayMs));
+      if(control?.destroy===true){req.socket.destroy();return;}
+      if(Number.isInteger(control?.status))res.statusCode=control.status;
+      if(control?.raw!==undefined){res.end(control.raw);return;}
+      res.end(JSON.stringify(control?.body??{version:'test-1'}));return;
+    }
     if(req.method==='GET'&&req.url==='/api/channel/'){res.end(JSON.stringify([...state.channels.values()]));return;}
     const match=/^\/api\/channel\/([^/]+)$/.exec(req.url);
     if(req.method==='GET'&&match){const channel=state.channels.get(decodeURIComponent(match[1]));if(!channel){res.statusCode=404;res.end('{}');return;}res.end(JSON.stringify(channel));return;}

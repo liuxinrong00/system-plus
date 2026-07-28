@@ -2,7 +2,7 @@ import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { dirname, join, relative, resolve } from "node:path";
 import { rename, rm } from "node:fs/promises";
 import { CLI_USAGE, parseRoles } from "./arguments.mjs";
-import { CliError, CliUsageError, commandFailure } from "./errors.mjs";
+import { CliError, CliUsageError, commandFailure, normalizeCliFindings } from "./errors.mjs";
 import {
   absoluteOperatorPath,
   assertPathAbsent,
@@ -14,9 +14,35 @@ import {
   writePublicFile,
   writePublicJson,
 } from "./secure-files.mjs";
+import { BACKUP_MANIFEST_RETENTION_CLASSES } from "../shared/backup-manifest.mjs";
 
 const USERNAME_PATTERN = /^[a-z][a-z0-9._-]{2,63}$/;
 const USER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const MAINTENANCE_REASON_PATTERN = /^[A-Z][A-Z0-9_:-]{0,63}$/;
+const OPERATIONAL_MODES = new Set(["ACTIVE", "FREEZING", "FROZEN"]);
+const INVENTORY_ID_KEYS = Object.freeze([
+  "leasedMutationJobIds",
+  "liveOperationIds",
+  "pendingMutationJobIds",
+  "outcomeUnknownOperationIds",
+  "manualInterventionOperationIds",
+]);
+
+export const DOCTOR_FINDING_CODES = Object.freeze([
+  "DATABASE",
+  "AUDIT_CHAIN",
+  "CONFIG_SCHEMA",
+  "SECRET_SOURCE",
+  "TARGET_REACHABILITY",
+  "TARGET_CAPABILITY",
+  "TARGET_BINDING",
+  "WRITE_LOCK",
+  "MIGRATION",
+  "BACKUP_FRESHNESS",
+  "RECOVERY_DRILL",
+  "RELEASE_METADATA",
+  "SBOM_PROVENANCE",
+]);
 
 function requireFunction(root, path) {
   let value = root;
@@ -46,6 +72,17 @@ function requireRecord(value, code = "INVALID_PORT_RESULT") {
     throw new CliError(code, "A runtime component returned an invalid result.");
   }
   return value;
+}
+
+function dataProperty(record, key) {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(record, key);
+    return descriptor !== undefined && Object.hasOwn(descriptor, "value")
+      ? descriptor.value
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function configPath(value) {
@@ -87,6 +124,70 @@ function validateUserId(value) {
   return value;
 }
 
+function validateReasonCode(value) {
+  if (typeof value !== "string" || !MAINTENANCE_REASON_PATTERN.test(value)) {
+    throw new CliUsageError("MAINTENANCE_REASON_INVALID", "The maintenance reason code is invalid.");
+  }
+  return value;
+}
+
+function validateEpoch(value) {
+  if (typeof value !== "string" || !/^[1-9]\d{0,15}$/.test(value)) {
+    throw new CliUsageError("WRITER_EPOCH_INVALID", "The expected writer epoch is invalid.");
+  }
+  const epoch = Number(value);
+  if (!Number.isSafeInteger(epoch)) throw new CliUsageError("WRITER_EPOCH_INVALID", "The expected writer epoch is invalid.");
+  return epoch;
+}
+
+function validateTargetFingerprint(value) {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) {
+    throw new CliUsageError("TARGET_FINGERPRINT_INVALID", "The approved target fingerprint is invalid.");
+  }
+  return value;
+}
+
+function validateRetentionClass(value) {
+  if (!BACKUP_MANIFEST_RETENTION_CLASSES.includes(value)) {
+    throw new CliUsageError("BACKUP_RETENTION_INVALID", "The backup retention class is invalid.");
+  }
+  return value;
+}
+
+function maintenanceStatusProjection(value) {
+  const record = requireRecord(value, "MAINTENANCE_RESULT_INVALID");
+  const mode = dataProperty(record, "mode");
+  const writerEpoch = dataProperty(record, "writerEpoch");
+  const frozenAt = dataProperty(record, "frozenAt");
+  const frozenTargetFingerprint = dataProperty(record, "frozenTargetFingerprint");
+  const frozenEvidenceValid = mode === "FROZEN"
+    ? Number.isSafeInteger(frozenAt) && frozenAt >= 0 && typeof frozenTargetFingerprint === "string" && /^[0-9a-f]{64}$/.test(frozenTargetFingerprint)
+    : frozenAt === null && frozenTargetFingerprint === null;
+  if (!OPERATIONAL_MODES.has(mode) || !Number.isSafeInteger(writerEpoch) || writerEpoch < 1 || !frozenEvidenceValid) {
+    throw new CliError("MAINTENANCE_RESULT_INVALID", "The maintenance result is invalid.");
+  }
+  return Object.freeze({ mode, writerEpoch, frozenAt, frozenTargetFingerprint });
+}
+
+function maintenanceInventoryProjection(value) {
+  const record = requireRecord(value, "MAINTENANCE_RESULT_INVALID");
+  const status = maintenanceStatusProjection(record);
+  const projection = { ...status };
+  const currentTargetFingerprint = dataProperty(record, "currentTargetFingerprint");
+  if (typeof currentTargetFingerprint !== "string" || !/^[0-9a-f]{64}$/.test(currentTargetFingerprint)) {
+    throw new CliError("MAINTENANCE_RESULT_INVALID", "The maintenance inventory is invalid.");
+  }
+  projection.currentTargetFingerprint = currentTargetFingerprint;
+  for (const key of INVENTORY_ID_KEYS) {
+    const ids = dataProperty(record, key);
+    if (!Array.isArray(ids) || ids.length > 10_000 || ids.some((id) => typeof id !== "string" || !USER_ID_PATTERN.test(id)) || new Set(ids).size !== ids.length) {
+      throw new CliError("MAINTENANCE_RESULT_INVALID", "The maintenance inventory is invalid.");
+    }
+    projection[key] = Object.freeze([...ids]);
+  }
+  return Object.freeze(projection);
+}
+
 function runtimePaths(finalRoot, stageRoot) {
   const relativePaths = Object.freeze({
     dataDirectory: "data",
@@ -99,6 +200,7 @@ function runtimePaths(finalRoot, stageRoot) {
     targetConfigPath: join("config", "targets.json"),
     authRootKeyPath: join("secrets", "auth-root.key"),
     fingerprintKeyPath: join("secrets", "fingerprint.key"),
+    loginRateLimitKeyPath: join("secrets", "login-rate-limit.key"),
     auditPrivateKeyPath: join("secrets", "audit-signing-private.pem"),
     auditPublicKeyPath: join("config", "audit-signing-public.pem"),
     enrollmentPath: join("secrets", "bootstrap-enrollment.json"),
@@ -132,6 +234,7 @@ async function initializeRuntime(options, ports) {
   const paths = runtimePaths(prepared.root, prepared.stage);
   const authRootKey = randomBytes(32);
   const fingerprintKey = randomBytes(32);
+  const loginRateLimitKey = randomBytes(32);
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" });
   const publicKeyPem = publicKey.export({ type: "spki", format: "pem" });
@@ -149,6 +252,7 @@ async function initializeRuntime(options, ports) {
 
     await writePrivateFile(paths.stage.authRootKeyPath, authRootKey);
     await writePrivateFile(paths.stage.fingerprintKeyPath, fingerprintKey);
+    await writePrivateFile(paths.stage.loginRateLimitKeyPath, loginRateLimitKey);
     await writePrivateFile(paths.stage.auditPrivateKeyPath, privateKeyPem);
     await writePublicFile(paths.stage.auditPublicKeyPath, publicKeyPem);
 
@@ -208,6 +312,7 @@ async function initializeRuntime(options, ports) {
   } finally {
     authRootKey.fill(0);
     fingerprintKey.fill(0);
+    loginRateLimitKey.fill(0);
     if (Buffer.isBuffer(privateKeyPem)) {
       privateKeyPem.fill(0);
     }
@@ -354,7 +459,7 @@ async function createBackup(options, ports) {
   await callPort(
     ports,
     ["backup", "create"],
-    { config: checked, destination },
+    { config: checked, destination, actorId:validateUserId(options["actor-id"]), retentionClass:validateRetentionClass(options["retention-class"]) },
     "BACKUP_CREATE_FAILED",
     "Backup creation failed.",
   );
@@ -430,9 +535,12 @@ async function auditCommand(kind, options, ports) {
     "Configuration validation failed.",
   ));
   const input = { config: checked };
+  const checkpointArtifactRequested = kind === "checkpoint" && options.to !== undefined;
   if (options.to !== undefined) {
     input.destination = absoluteOperatorPath(options.to, "audit output path");
-    await assertPathAbsent(input.destination, "The audit output path already exists.");
+    if (kind !== "checkpoint") {
+      await assertPathAbsent(input.destination, "The audit output path already exists.");
+    }
   }
   const result = await callPort(
     ports,
@@ -441,45 +549,97 @@ async function auditCommand(kind, options, ports) {
     `AUDIT_${kind.toUpperCase()}_FAILED`,
     `Audit ${kind} failed.`,
   );
+  if (kind === "checkpoint") {
+    const checkpoint = requireRecord(result);
+    const completed = checkpoint.ok === true
+      && checkpoint.databaseInserted === true
+      && checkpoint.artifactCreated === checkpointArtifactRequested;
+    if (!completed) {
+      if (checkpointArtifactRequested
+          && checkpoint.databaseInserted === false
+          && checkpoint.artifactCreated === true) {
+        if (checkpoint.artifactRemoved === true) {
+          throw new CliError(
+            "AUDIT_CHECKPOINT_DATABASE_FAILED",
+            "Audit checkpoint database insertion failed; the newly created artifact was removed.",
+          );
+        }
+        throw new CliError(
+          "AUDIT_CHECKPOINT_CLEANUP_UNCONFIRMED",
+          "Audit checkpoint database insertion failed; artifact cleanup could not be confirmed.",
+        );
+      }
+      throw new CliError("AUDIT_CHECKPOINT_FAILED", "Audit checkpoint did not complete.");
+    }
+    return {
+      message: checkpointArtifactRequested
+        ? "Signed audit checkpoint artifact created and matching database checkpoint stored."
+        : "Signed audit checkpoint stored in the database only.",
+    };
+  }
   if (kind === "verify" && result !== true && result?.ok !== true) {
     throw new CliError("AUDIT_INVALID", "Audit chain verification failed.");
   }
   const message = {
     verify: "Audit chain and signed checkpoints are valid.",
     export: "Audit export created and verified.",
-    checkpoint: "Signed audit checkpoint created.",
   }[kind];
   return { message };
 }
 
-async function doctor(options, ports) {
-  const checked = requireRecord(await callPort(
+async function checkedMaintenanceConfig(options, ports) {
+  return requireRecord(await callPort(
     ports,
     ["config", "check"],
-    { configPath: configPath(options.config), requireLoopback: options["require-loopback"] === true },
+    { configPath: configPath(options.config), requireLoopback: false },
     "CONFIG_INVALID",
     "Configuration validation failed.",
   ));
+}
+
+async function maintenanceCommand(kind, options, ports) {
+  const config = await checkedMaintenanceConfig(options, ports);
+  if (kind === "status") {
+    const status = maintenanceStatusProjection(await callPort(ports,["maintenance","status"],{config},"MAINTENANCE_STATUS_FAILED","Maintenance status could not be read."));
+    return { message: JSON.stringify(status) };
+  }
+  if (kind === "inventory") {
+    const inventory = maintenanceInventoryProjection(await callPort(ports,["maintenance","inventory"],{config},"MAINTENANCE_INVENTORY_FAILED","Maintenance inventory could not be read."));
+    return { message: JSON.stringify(inventory) };
+  }
+  const actorId=validateUserId(options["actor-id"]),reasonCode=validateReasonCode(options.reason);
+  if (kind === "freeze") {
+    const status=maintenanceStatusProjection(await callPort(ports,["maintenance","freeze"],{config,actorId,reasonCode},"MAINTENANCE_FREEZE_FAILED","Writer freeze did not complete."));
+    if(status.mode!=="FROZEN")throw new CliError("MAINTENANCE_FREEZE_INCOMPLETE","Writer freeze did not complete.");
+    return {message:JSON.stringify(status)};
+  }
+  const expectedEpoch=validateEpoch(options["expected-epoch"]);
+  const expectedTargetFingerprint=validateTargetFingerprint(options["target-fingerprint"]);
+  const status=maintenanceStatusProjection(await callPort(ports,["maintenance","activate"],{config,actorId,reasonCode,expectedEpoch,expectedTargetFingerprint},"MAINTENANCE_ACTIVATE_FAILED","Writer activation did not complete."));
+  return {message:JSON.stringify(status)};
+}
+
+async function doctor(options, ports) {
   const result = requireRecord(await callPort(
     ports,
     ["doctor", "run"],
-    { config: checked, requireLoopback: options["require-loopback"] === true },
+    {
+      configPath: configPath(options.config),
+      requireLoopback: options["require-loopback"] === true,
+    },
     "DOCTOR_FAILED",
     "Runtime diagnostics failed.",
   ));
-  const findings = Array.isArray(result.findings)
-    ? result.findings.map((finding) => Object.freeze({
-      code: typeof finding?.code === "string" && /^[A-Z0-9_]{1,64}$/.test(finding.code)
-        ? finding.code
-        : "INVALID_FINDING",
-      status: finding?.status === "ok" || finding?.status === "warn" || finding?.status === "error"
-        ? finding.status
-        : "error",
-    }))
-    : [];
-  const ok = result.ok === true && findings.every((finding) => finding.status !== "error");
+  const findings = normalizeCliFindings(dataProperty(result, "findings"), DOCTOR_FINDING_CODES);
+  const ok = dataProperty(result, "ok") === true
+    && findings.every((finding) => finding.status !== "error");
   if (!ok) {
-    throw new CliError("DOCTOR_UNHEALTHY", "Doctor found one or more unsafe runtime conditions.");
+    throw new CliError(
+      "DOCTOR_UNHEALTHY",
+      "Doctor found one or more unsafe runtime conditions.",
+      1,
+      { findings },
+    );
   }
   return { message: "Doctor checks passed.", findings };
 }
@@ -512,6 +672,14 @@ export async function executeCliCommand(parsed, ports) {
       return auditCommand("export", parsed.options, ports);
     case "audit-checkpoint":
       return auditCommand("checkpoint", parsed.options, ports);
+    case "maintenance-status":
+      return maintenanceCommand("status", parsed.options, ports);
+    case "maintenance-inventory":
+      return maintenanceCommand("inventory", parsed.options, ports);
+    case "maintenance-freeze":
+      return maintenanceCommand("freeze", parsed.options, ports);
+    case "maintenance-activate":
+      return maintenanceCommand("activate", parsed.options, ports);
     case "doctor":
       return doctor(parsed.options, ports);
     default:

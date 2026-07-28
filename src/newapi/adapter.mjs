@@ -10,15 +10,17 @@ import {
   normalizeCapabilityResponse,
 } from "./profile.mjs";
 
-const ADAPTER_KEYS = new Set(["client", "profile", "normalizationLimits"]);
-const WRITE_INPUT_KEYS = new Set(["values", "expectedProjection"]);
-const UPDATE_INPUT_KEYS = new Set(["channelId", "values", "expectedProjection"]);
+const ADAPTER_KEYS = new Set(["client", "profile", "normalizationLimits", "mutationGuard"]);
+const WRITE_INPUT_KEYS = new Set(["values", "expectedProjection", "writerEpoch"]);
+const UPDATE_INPUT_KEYS = new Set(["channelId", "values", "expectedProjection", "writerEpoch"]);
 const STATE_INPUT_KEYS = new Set([
   "channelId",
   "enabled",
   "values",
   "expectedProjection",
+  "writerEpoch",
 ]);
+const OBSERVE_STATE_INPUT_KEYS = new Set(["channelId", "enabled", "expectedProjection"]);
 
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -158,6 +160,18 @@ export function createNewApiAdapter(input) {
   const normalizationLimits = compileJsonLimits(input.normalizationLimits);
   let writesLockedReason = profile.writesEnabled ? null : "PROFILE_READ_ONLY";
   let closed = false;
+  const mutationGuard = input.mutationGuard;
+  if (mutationGuard !== undefined && typeof mutationGuard !== "function") {
+    throw new TypeError("Mutation guard must be a function");
+  }
+
+  const assertMutationFence = (capabilityName, writerEpoch) => {
+    if (mutationGuard === undefined) return;
+    if (!Number.isSafeInteger(writerEpoch) || writerEpoch < 1) {
+      throw safeCapabilityError(capabilityName);
+    }
+    mutationGuard(Object.freeze({ capability: capabilityName, writerEpoch }));
+  };
 
   const lockWrites = (reason) => {
     if (writesLockedReason === null) writesLockedReason = reason;
@@ -209,10 +223,23 @@ export function createNewApiAdapter(input) {
     capability(name);
   };
 
+  const queryObservedChannel = async (channelId) => {
+    const result = await execute("queryChannel", { channelId });
+    const observed = oneChannel(result.data, "queryChannel");
+    if (!sameValue(observed[profile.channel.idField], channelId)) {
+      lockWrites("QUERY_ID_DRIFT");
+      throw new NewApiDriftError({
+        requestBytesSent: false,
+        outcome: NEWAPI_OUTCOMES.FAILED_SAFE,
+        capability: "queryChannel",
+      });
+    }
+    return Object.freeze({ result, observed });
+  };
+
   const queryForVerification = async (channelId) => {
-    let result;
     try {
-      result = await execute("queryChannel", { channelId });
+      return await queryObservedChannel(channelId);
     } catch (error) {
       if (error instanceof NewApiError) {
         error.requestBytesSent = true;
@@ -220,16 +247,6 @@ export function createNewApiAdapter(input) {
       }
       throw error;
     }
-    const observed = oneChannel(result.data, "queryChannel");
-    if (!sameValue(observed[profile.channel.idField], channelId)) {
-      lockWrites("QUERY_ID_DRIFT");
-      throw new NewApiDriftError({
-        requestBytesSent: true,
-        outcome: NEWAPI_OUTCOMES.OUTCOME_UNKNOWN,
-        capability: "queryChannel",
-      });
-    }
-    return Object.freeze({ result, observed });
   };
 
   const verifyProjection = async (channelId, provided, forcedStatus) => {
@@ -296,6 +313,43 @@ export function createNewApiAdapter(input) {
       return execute("queryChannel", parameters);
     },
 
+    async observeChannelState(stateInput) {
+      exactRecord(stateInput, OBSERVE_STATE_INPUT_KEYS);
+      if (typeof stateInput.enabled !== "boolean") {
+        throw safeCapabilityError("queryChannel");
+      }
+      const channelId = scalarIdentifier(stateInput.channelId);
+      const observedResult = await queryObservedChannel(channelId);
+      const observedStatus = observedResult.observed[profile.channel.statusField];
+      const normalizedState = stateInput.enabled
+        ? profile.channel.enabledValue
+        : profile.channel.disabledValue;
+      const expectedProjection = makeExpectedProjection(
+        profile.channel,
+        stateInput.expectedProjection,
+        channelId,
+        observedStatus,
+      );
+      const comparison = compareChannelProjection(
+        profile.channel.comparisonFields,
+        expectedProjection,
+        observedResult.observed,
+      );
+      const observedEnabled = sameValue(observedStatus, profile.channel.enabledValue)
+        ? true
+        : sameValue(observedStatus, profile.channel.disabledValue)
+          ? false
+          : null;
+      return Object.freeze({
+        result: observedResult.result,
+        observed: observedResult.observed,
+        comparison,
+        stateMatches: sameValue(observedStatus, normalizedState),
+        observedEnabled,
+        capabilityHash: profile.hash,
+      });
+    },
+
     async discoverModels(channelId, parameters = {}) {
       exactRecord(parameters, new Set(capability("models").request.inputNames));
       return execute("models", { ...parameters, channelId: scalarIdentifier(channelId) });
@@ -312,6 +366,7 @@ export function createNewApiAdapter(input) {
     async createDisabledChannel(writeInput) {
       exactRecord(writeInput, WRITE_INPUT_KEYS);
       assertWritesAvailable("createDisabled");
+      assertMutationFence("createDisabled", writeInput.writerEpoch);
       const created = await execute("createDisabled", writeInput.values);
       const idField = profile.capabilities.createDisabled.idField;
       const channelId = scalarIdentifier(
@@ -335,6 +390,7 @@ export function createNewApiAdapter(input) {
     async updateChannel(updateInput) {
       exactRecord(updateInput, UPDATE_INPUT_KEYS);
       assertWritesAvailable("updateChannel");
+      assertMutationFence("updateChannel", updateInput.writerEpoch);
       const channelId = scalarIdentifier(updateInput.channelId);
       if (!isRecord(updateInput.values) || Object.hasOwn(updateInput.values, "channelId")) {
         throw safeCapabilityError("updateChannel");
@@ -361,6 +417,7 @@ export function createNewApiAdapter(input) {
     async setChannelEnabled(stateInput) {
       exactRecord(stateInput, STATE_INPUT_KEYS);
       assertWritesAvailable("updateChannel");
+      assertMutationFence("updateChannel", stateInput.writerEpoch);
       if (typeof stateInput.enabled !== "boolean") {
         throw safeCapabilityError("updateChannel");
       }

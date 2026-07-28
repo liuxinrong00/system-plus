@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "Verify migration and session persistence invariants"}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Verify request and runtime safety boundaries"}
+{"file": ".trellis/spec/backend/execution-guidelines.md", "reason": "Verify one-attempt mutation and reconciliation invariants"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "Verify browser consumes server contracts safely"}
